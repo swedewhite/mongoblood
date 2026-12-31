@@ -1,0 +1,77 @@
+namespace mongoblood.opstore
+
+test "opstore insert, point lookup, update, delete, and HTAP tombstone tracking" {
+    let s = OpStore.new("orders")
+    let d0 = s.insert_json(r#"{"_id":10,"region":"us-east","amount":120.5,"status":"paid"}"#)?
+    let d1 = s.insert_json(r#"{"_id":20,"region":"eu-west","amount":85.0,"status":"pending"}"#)?
+    let d2 = s.insert_json(r#"{"region":"us-east","amount":450.0,"status":"paid"}"#)? // auto _id
+
+    assert s.live_count() == 3u64
+    assert s.find_by_id_i64(10) == .Some(d0)
+    assert s.find_by_id_i64(20) == .Some(d1)
+    assert s.find_by_id_i64(1) == .Some(d2)
+    assert s.find_by_id_i64(999) is .None
+
+    // Verify zero heap allocations on primary `_id` lookup!
+    let a0 = std.perf.heap_allocs()
+    let hits: u64 = 0u64
+    for _ in 0..500u64 {
+        if s.find_by_id_i64(10) is .Some(_) { hits += 1u64 }
+    }
+    let a1 = std.perf.heap_allocs()
+    assert hits == 500u64
+    assert a1 == a0
+
+    // Simulate HTAP compaction watermark, then update & delete compacted rows
+    let _ = s.mark_compacted()
+    assert s.delta_count() == 0u64
+
+    let d1_new = s.replace_by_id(.Int64(20), mongoblood.bson.json_to_bson(r#"{"_id":20,"region":"eu-west","amount":99.0,"status":"paid"}"#)?)?
+    assert d1_new != d1
+    assert s.compacted_tombstones.contains(d1)
+    assert s.delta_count() == 1u64
+    assert s.live_count() == 3u64
+
+    assert s.delete_by_id(.Int64(10))
+    assert s.compacted_tombstones.contains(d0)
+    assert s.live_count() == 2u64
+}
+
+test "opstore secondary Roaring bitmap intersection and sorted range index" {
+    let s = OpStore.new("events")
+    s.create_index("idx_region", "region", .Bitmap)?
+    s.create_index("idx_status", "status", .Bitmap)?
+    s.create_index("idx_price", "price", .Range)?
+
+    for i in 0..200i64 {
+        let reg = if i % 4 == 0 { "us-east" } else if i % 4 == 1 { "us-west" } else if i % 4 == 2 { "eu-west" } else { "ap-south" }
+        let st = if i % 3 == 0 { "paid" } else { "open" }
+        let price = i * 10
+        let _ = s.insert_json("{\"_id\":$i,\"region\":\"$reg\",\"status\":\"$st\",\"price\":$price}")?
+    }
+
+    // Roaring bitmap intersection: region == "us-east" AND status == "paid"
+    let k_reg = std.bytes.Bytes.new()
+    mongoblood.bson.encode_canonical_key(.Str("us-east"), mut k_reg)
+    let k_st = std.bytes.Bytes.new()
+    mongoblood.bson.encode_canonical_key(.Str("paid"), mut k_st)
+
+    let .Some(b1) = s.bitmap_indexes[0].lookup_eq(k_reg.view_of()) else { assert false; return }
+    let .Some(b2) = s.bitmap_indexes[1].lookup_eq(k_st.view_of()) else { assert false; return }
+    let inter = b1.intersection(b2)
+    // i in 0..200 with i % 12 == 0 => 0,12,24,...,192 => 17 docs
+    assert inter.len() == 17u64
+
+    // Sorted range index: 500 <= price < 1000 => i in 50..100 => 50 docs
+    let k_lo = std.bytes.Bytes.new()
+    mongoblood.bson.encode_canonical_key(.Int64(500), mut k_lo)
+    let k_hi = std.bytes.Bytes.new()
+    mongoblood.bson.encode_canonical_key(.Int64(1000), mut k_hi)
+    let r_hits = s.range_indexes[0].lookup_range(.Some(k_lo.into_vec()), true, .Some(k_hi.into_vec()), false, s.live_ids)
+    assert r_hits.len() == 50u64
+
+    // Intersect bitmap index with range index!
+    let all_three = inter.intersection(r_hits)
+    // Multiples of 12 in 50..100: 60, 72, 84, 96 => 4 docs
+    assert all_three.len() == 4u64
+}

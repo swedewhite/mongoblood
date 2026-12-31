@@ -1,0 +1,693 @@
+/// Smart MongoDB `OP_MSG` HTAP Proxy Router.
+///
+/// Sits transparently between MongoDB applications/drivers and `(mongod, MongoBlood)`:
+/// - **OLTP Fast Path -> `mongod`**: forwards all writes (`insert`, `update`, `delete`, `findAndModify`,
+///   DDL, transactions), `_id` point lookups, and primary-pinned operational reads directly to upstream
+///   `mongod` over a persistent `OpMsgClient` connection with zero BSON re-encoding.
+/// - **OLAP Fast Path -> MongoBlood MVCC**: routes supported analytical `aggregate` pipelines,
+///   `explain`, analytical `count`, `compact`, and `mvccStats` to `MvccDatabase.aggregate_isolated`
+///   (lock-free `Shared<SegmentCatalog>` SIMD F3V scan inside a bounded OLAP concurrency pool!).
+/// - **Safe Automatic Fallback**: any `aggregate` pipeline targeting an unsynced collection or using
+///   an unsupported operator (`$graphLookup`, `$geoNear`, `$facet`, `$out`, `$merge`, `$changeStream`)
+///   seamlessly falls back to upstream `mongod` without breaking the client!
+namespace mongoblood.wire
+
+@derive(Copy, Eq, Show)
+pub enum RouteDecision {
+    LocalHandshake
+    UpstreamOltp
+    MongoBloodOlap
+}
+
+/// Configuration for the Smart `OP_MSG` HTAP Proxy Router.
+pub struct ProxyConfig {
+    pub upstream_host: str = "127.0.0.1"
+    pub upstream_port: u16 = 27017u16
+    /// Hardened client-facing server config (timeouts, CRC-32C, constant-time auth, QueryLimits).
+    pub server: ServerConfig = ServerConfig {}
+    /// Optional auth token for upstream `mongod` / MongoBlood server.
+    pub upstream_auth_token: Option<std.Redacted<str>> = .None
+    pub upstream_checksum: bool = false
+    /// Route `count` commands on mirrored collections to MongoBlood OLAP tier.
+    pub route_count_to_olap: bool = true
+    /// Optional dev/standalone mode: mirror upstream-acked `insert`/`delete` locally without CDC.
+    /// Leave `false` (default) when `$changeStream` CDC worker is tailing `mongod`!
+    pub mirror_writes_inline: bool = false
+    /// Use multi-core `PoolTasks` parallel F3V execution for routed OLAP pipelines.
+    pub parallel_olap: bool = true
+}
+
+/// Live atomic counters for proxy routing decisions.
+@derive(Copy, Eq, Show)
+pub struct ProxyStats {
+    pub local_handled: u64 = 0u64
+    pub oltp_forwarded: u64 = 0u64
+    pub olap_accelerated: u64 = 0u64
+    pub olap_fallbacks: u64 = 0u64
+    pub upstream_errors: u64 = 0u64
+}
+
+/// Thread-safe shared proxy metrics holder (`linear`: call `.share()` / `ProxyMetrics.release(move m)`).
+pub linear struct ProxyMetrics {
+    priv inner: std.sync.Shared<std.sync.Mutex<ProxyStats>>
+}
+
+pub fn ProxyMetrics.new() -> ProxyMetrics {
+    ProxyMetrics { inner: std.sync.Shared.new_mutex(ProxyStats {}) }
+}
+
+pub fn ProxyMetrics.share(m: ProxyMetrics) -> ProxyMetrics {
+    ProxyMetrics { inner: m.inner.share() }
+}
+
+pub fn ProxyMetrics.release(move m: ProxyMetrics) {
+    let ProxyMetrics { inner } = move m
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn ProxyMetrics.snapshot(m: ProxyMetrics) -> ProxyStats {
+    std.sync.Shared.with_mutex(m.inner) { mut s => s }
+}
+
+priv fn ProxyMetrics.inc_local(m: ProxyMetrics) {
+    std.sync.Shared.with_mutex(m.inner) { mut s => s.local_handled += 1u64 }
+}
+
+priv fn ProxyMetrics.inc_oltp(m: ProxyMetrics) {
+    std.sync.Shared.with_mutex(m.inner) { mut s => s.oltp_forwarded += 1u64 }
+}
+
+priv fn ProxyMetrics.inc_olap(m: ProxyMetrics) {
+    std.sync.Shared.with_mutex(m.inner) { mut s => s.olap_accelerated += 1u64 }
+}
+
+priv fn ProxyMetrics.inc_fallback(m: ProxyMetrics) {
+    std.sync.Shared.with_mutex(m.inner) { mut s => s.olap_fallbacks += 1u64 }
+}
+
+priv fn ProxyMetrics.inc_upstream_err(m: ProxyMetrics) {
+    std.sync.Shared.with_mutex(m.inner) { mut s => s.upstream_errors += 1u64 }
+}
+
+// ============================================================================
+// Pure Request Classifier (OLTP vs OLAP Routing Policy)
+// ============================================================================
+
+priv fn has_name(names: [str], target: str) -> bool {
+    for i in 0..names.len() {
+        if names[i] == target { return true }
+    }
+    false
+}
+
+priv fn requests_primary_read(body: mongoblood.bson.Document) -> bool {
+    if body.get_cloned(r"$readPreference") is .Some(.Doc(rp)) {
+        if rp.get_cloned("mode") is .Some(.Str(m)) {
+            if m == "primary" { return true }
+        }
+    }
+    false
+}
+
+priv fn requests_analytics_hint(body: mongoblood.bson.Document) -> bool {
+    if body.get_cloned("hint") is .Some(.Str(h)) {
+        if h == "mongoblood" || h == "olap" { return true }
+    }
+    if body.get_cloned("comment") is .Some(.Str(c)) {
+        if c == "mongoblood" || c == "olap" { return true }
+    }
+    if body.get_cloned(r"$readPreference") is .Some(.Doc(rp)) {
+        if rp.get_cloned("mode") is .Some(.Str(m)) {
+            if m == "analytics" || m == "secondaryPreferred" { return true }
+        }
+    }
+    false
+}
+
+priv fn pipeline_forces_upstream(pvals: [mongoblood.bson.Value]) -> bool {
+    for i in 0..pvals.len() {
+        if pvals[i] is .Doc(sd) {
+            if !sd.fields.is_empty() {
+                let op = sd.fields[0u64].key
+                if op == r"$changeStream" || op == r"$out" || op == r"$merge" || op == r"$geoNear" || op == r"$graphLookup" {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Classify an inbound MongoDB `WireRequest` into `LocalHandshake`, `UpstreamOltp`, or `MongoBloodOlap`.
+pub fn classify_route(
+    req: WireRequest,
+    mirrored_collections: [str],
+    cfg: ProxyConfig,
+) -> RouteDecision {
+    if req.body.fields.is_empty() {
+        return .LocalHandshake
+    }
+    let cmd = req.body.fields[0u64].key
+    let cmd_arg = req.body.fields[0u64].value
+
+    // 1. Handshake, auth, and MongoBlood control commands are served locally at the proxy
+    if cmd == "hello" || cmd == "isMaster" || cmd == "ismaster" || cmd == "ping"
+        || cmd == "buildInfo" || cmd == "buildinfo" || cmd == "authenticate"
+        || cmd == "compact" || cmd == "mvccStats" {
+        return .LocalHandshake
+    }
+
+    // 2. All writes, DDL, cursor continuations, and transactions ALWAYS go upstream to `mongod`!
+    if cmd == "insert" || cmd == "update" || cmd == "delete" || cmd == "findAndModify"
+        || cmd == "getMore" || cmd == "killCursors" || cmd == "create" || cmd == "drop"
+        || cmd == "createIndexes" || cmd == "dropIndexes"
+        || cmd == "commitTransaction" || cmd == "abortTransaction"
+        || cmd == "startSession" || cmd == "endSessions" {
+        return .UpstreamOltp
+    }
+
+    // 3. Analytical `aggregate` & `explain`: route to MongoBlood if collection is mirrored
+    //    AND pipeline is supported (unless caller explicitly pinned `readPreference: primary`)!
+    if cmd == "aggregate" || cmd == "explain" {
+        let .Str(col_name) = cmd_arg else { return .UpstreamOltp }
+        if requests_primary_read(req.body) && !requests_analytics_hint(req.body) {
+            return .UpstreamOltp
+        }
+        if !has_name(mirrored_collections, col_name) && !requests_analytics_hint(req.body) {
+            return .UpstreamOltp
+        }
+        if req.body.get_cloned("pipeline") is .Some(.Array(pvals)) {
+            if pipeline_forces_upstream(pvals.view_of()) {
+                return .UpstreamOltp
+            }
+            // Dry-run parse to verify all stages are natively supported by MongoBlood
+            if (try mongoblood.mql.parse_pipeline_values(pvals.view_of())) is .Ok(_) {
+                return .MongoBloodOlap
+            }
+        }
+        return .UpstreamOltp
+    }
+
+    // 4. `count`: route to MongoBlood for mirrored collections if enabled
+    if cmd == "count" && cfg.route_count_to_olap {
+        if cmd_arg is .Str(col_name) {
+            if has_name(mirrored_collections, col_name) && !requests_primary_read(req.body) {
+                return .MongoBloodOlap
+            }
+        }
+        return .UpstreamOltp
+    }
+
+    // 5. `find`: point lookups & operational queries go upstream to `mongod` by default;
+    //    only explicit `hint: "mongoblood"` / `comment: "olap"` routes `find` to MongoBlood!
+    if cmd == "find" {
+        if requests_analytics_hint(req.body) {
+            if cmd_arg is .Str(col_name) {
+                if has_name(mirrored_collections, col_name) {
+                    return .MongoBloodOlap
+                }
+            }
+        }
+        return .UpstreamOltp
+    }
+
+    // Default safe choice: forward unknown commands upstream to `mongod`!
+    .UpstreamOltp
+}
+
+// ============================================================================
+// Local & OLAP Command Execution against `MvccDatabase`
+// ============================================================================
+
+priv fn handle_proxy_local(
+    mvcc_db: mongoblood.mql.MvccDatabase,
+    req: WireRequest,
+    cfg: ProxyConfig,
+    mut conn: ConnState,
+    metrics: ProxyMetrics,
+) -> mongoblood.bson.Document {
+    let cmd = req.body.fields[0u64].key
+    let cmd_arg = req.body.fields[0u64].value
+
+    if cmd == "hello" || cmd == "isMaster" || cmd == "ismaster" {
+        let d = mongoblood.bson.Document.new()
+        d.push("isWritablePrimary", .Bool(true))
+        d.push("ismaster", .Bool(true))
+        d.push("maxBsonObjectSize", .Int32(16_777_216i32))
+        d.push("maxMessageSizeBytes", .Int32(cfg.server.max_message_len.to_i32()))
+        d.push("maxWriteBatchSize", .Int32(MAX_INSERT_BATCH.to_i32()))
+        d.push("minWireVersion", .Int32(0i32))
+        d.push("maxWireVersion", .Int32(21i32))
+        d.push("readOnly", .Bool(false))
+        d.push("authRequired", .Bool(cfg.server.auth_token is .Some(_)))
+        d.push("proxyMode", .Str("MongoBlood HTAP Router (OLTP->mongod, OLAP->F3V MVCC)"))
+        d.push("ok", .Double(1.0))
+        return d
+    }
+    if cmd == "ping" { return ok_doc() }
+    if cmd == "authenticate" {
+        match cfg.server.auth_token {
+            .None => {
+                conn.authenticated = true
+                conn.auth_failures = 0u64
+                return ok_doc()
+            }
+            .Some(secret) => {
+                let cand: str = match req.body.get_cloned("token") {
+                    .Some(.Str(s)) => s
+                    _ => match req.body.get_cloned("key") {
+                        .Some(.Str(s)) => s
+                        _ => ""
+                    }
+                }
+                if !cand.is_empty() && secret.eq_str(cand) {
+                    conn.authenticated = true
+                    conn.auth_failures = 0u64
+                    return ok_doc()
+                }
+                conn.authenticated = false
+                conn.auth_failures += 1u64
+                return err_doc(18i32, "Authentication failed")
+            }
+        }
+    }
+    if !conn.authenticated {
+        return err_doc(13i32, "not authorized (authenticate first)")
+    }
+    if cmd == "buildInfo" || cmd == "buildinfo" {
+        let d = mongoblood.bson.Document.new()
+        d.push("version", .Str("7.0.0-mongoblood-proxy"))
+        d.push("engine", .Str("MongoBlood Smart HTAP Proxy (MVCC F3V + mongod OLTP)"))
+        d.push("ok", .Double(1.0))
+        return d
+    }
+    if cmd == "mvccStats" {
+        let ps = metrics.snapshot()
+        let d = mongoblood.bson.Document.new()
+        d.push("localHandled", .Int64(ps.local_handled.to_i64()))
+        d.push("oltpForwarded", .Int64(ps.oltp_forwarded.to_i64()))
+        d.push("olapAccelerated", .Int64(ps.olap_accelerated.to_i64()))
+        d.push("olapFallbacks", .Int64(ps.olap_fallbacks.to_i64()))
+        d.push("upstreamErrors", .Int64(ps.upstream_errors.to_i64()))
+        if cmd_arg is .Str(cname) {
+            if mvcc_db.get_collection(cname) is .Some(col) {
+                defer mongoblood.mql.MvccCollection.release(move col)
+                let cs = col.stats_snapshot()
+                d.push("snapshotVersion", .Int64(cs.snapshot_version.to_i64()))
+                d.push("segmentsCount", .Int64(cs.segments_count.to_i64()))
+                d.push("compactedRows", .Int64(cs.compacted_rows.to_i64()))
+                d.push("compactionsCompleted", .Int64(cs.compactions_completed.to_i64()))
+                d.push("liveDeltaRows", .Int64(cs.live_delta_rows.to_i64()))
+            }
+        }
+        d.push("ok", .Double(1.0))
+        return d
+    }
+    if cmd == "compact" {
+        let .Str(col_name) = cmd_arg else { return err_doc(2i32, "compact requires collection name") }
+        let .Some(col) = mvcc_db.get_collection(col_name) else {
+            return err_doc(26i32, "collection not found in MongoBlood: $col_name")
+        }
+        defer mongoblood.mql.MvccCollection.release(move col)
+        let rows = col.compact_once(true)
+        let st = col.stats_snapshot()
+        let d = mongoblood.bson.Document.new()
+        d.push("compactedRows", .Int64(rows.to_i64()))
+        d.push("snapshotVersion", .Int64(st.snapshot_version.to_i64()))
+        d.push("segments", .Int64(st.segments_count.to_i64()))
+        d.push("ok", .Double(1.0))
+        return d
+    }
+    err_doc(59i32, "unsupported local proxy command: $cmd")
+}
+
+/// Execute an analytical command against `MvccDatabase` inside its isolated OLAP pool.
+/// Returns `.Some(reply_doc)` on local completion, or `.None` if the proxy should fall back upstream!
+priv fn handle_proxy_olap(
+    mvcc_db: mongoblood.mql.MvccDatabase,
+    req: WireRequest,
+    cfg: ProxyConfig,
+) -> Option<mongoblood.bson.Document> needs { std.tasks.Tasks } {
+    let cmd = req.body.fields[0u64].key
+    let .Str(col_name) = req.body.fields[0u64].value else { return .None }
+
+    if cmd == "aggregate" {
+        let .Some(.Array(pvals)) = req.body.get_cloned("pipeline") else { return .None }
+        let stages = mongoblood.mql.parse_pipeline_values(pvals.view_of()) catch {
+            mongoblood.mql.MqlError.ResourceLimit { msg } => return .Some(err_doc(2i32, msg))
+            _ => return .None // Safe fallback to mongod!
+        }
+        match try mvcc_db.aggregate_isolated(col_name, stages.view_of(), cfg.server.query_limits, cfg.parallel_olap) {
+            .Ok((docs, _)) => return .Some(cursor_doc("${mvcc_db.name}.$col_name", move docs))
+            .Err(mongoblood.mql.MqlError.ResourceLimit { msg }) => return .Some(err_doc(2i32, msg))
+            .Err(_) => return .None
+        }
+    }
+
+    if cmd == "explain" {
+        let .Some(.Array(pvals)) = req.body.get_cloned("pipeline") else { return .None }
+        let stages = mongoblood.mql.parse_pipeline_values(pvals.view_of()) catch {
+            mongoblood.mql.MqlError.ResourceLimit { msg } => return .Some(err_doc(2i32, msg))
+            _ => return .None
+        }
+        match try mvcc_db.aggregate_isolated(col_name, stages.view_of(), cfg.server.query_limits, cfg.parallel_olap) {
+            .Ok((_, exp)) => {
+                let d = mongoblood.bson.Document.new()
+                d.push("routedTo", .Str("MongoBloodOlap"))
+                d.push("collection", .Str(exp.collection))
+                d.push("strategy", .Str(exp.strategy.label()))
+                d.push("segmentsCount", .Int64(exp.segments_count.to_i64()))
+                d.push("totalGranules", .Int64(exp.prune_stats.total_granules.to_i64()))
+                d.push("prunedBySparse", .Int64(exp.prune_stats.pruned_by_sparse.to_i64()))
+                d.push("prunedByZoneMap", .Int64(exp.prune_stats.pruned_by_zonemap.to_i64()))
+                d.push("prunedByBloom", .Int64(exp.prune_stats.pruned_by_bloom.to_i64()))
+                d.push("scannedGranules", .Int64(exp.prune_stats.scanned_granules.to_i64()))
+                d.push("deltaRowsScanned", .Int64(exp.delta_rows_scanned.to_i64()))
+                d.push("encodings", .Str(exp.encodings))
+                d.push("resultRows", .Int64(exp.result_rows.to_i64()))
+                d.push("elapsedNs", .Int64(exp.elapsed_ns.to_i64()))
+                d.push("ok", .Double(1.0))
+                return .Some(move d)
+            }
+            .Err(mongoblood.mql.MqlError.ResourceLimit { msg }) => return .Some(err_doc(2i32, msg))
+            .Err(_) => return .None
+        }
+    }
+
+    if cmd == "count" {
+        let filter: mongoblood.mql.Filter = match req.body.get_cloned("query") {
+            .Some(.Doc(fd)) => mongoblood.mql.parse_filter_doc(fd) catch { _ => return .None }
+            _ => .All
+        }
+        let stages: Vec<mongoblood.mql.Stage> = [.Match(move filter), .CountStage("n")]
+        match try mvcc_db.aggregate_isolated(col_name, stages.view_of(), cfg.server.query_limits, false) {
+            .Ok((docs, _)) => {
+                let cnt: i64 = if !docs.is_empty() { docs[0u64].get_cloned("n")?.as_i64() ?? 0 } else { 0 }
+                let d = mongoblood.bson.Document.new()
+                d.push("n", .Int64(cnt))
+                d.push("ok", .Double(1.0))
+                return .Some(move d)
+            }
+            .Err(_) => return .None
+        }
+    }
+
+    if cmd == "find" {
+        let .Some(col) = mvcc_db.get_collection(col_name) else { return .None }
+        defer mongoblood.mql.MvccCollection.release(move col)
+        let filter: mongoblood.mql.Filter = match req.body.get_cloned("filter") {
+            .Some(.Doc(fd)) => mongoblood.mql.parse_filter_doc(fd) catch { _ => return .None }
+            _ => .All
+        }
+        let req_limit = match req.body.get_cloned("limit") {
+            .Some(v) => { let n = v.as_i64() ?? 0; if n > 0 { n.to_u64() } else { 0u64 } }
+            .None => 0u64
+        }
+        let lim = if req_limit == 0u64 { cfg.server.query_limits.max_output_docs }
+                  else { std.num.min(req_limit, cfg.server.query_limits.max_output_docs) }
+        match try col.find(filter, lim) {
+            .Ok((docs, _)) => return .Some(cursor_doc("${mvcc_db.name}.$col_name", move docs))
+            .Err(_) => return .None
+        }
+    }
+
+    .None
+}
+
+priv fn mirror_write_to_mvcc(mvcc_db: mongoblood.mql.MvccDatabase, req: WireRequest) {
+    if req.body.fields.is_empty() { return }
+    let cmd = req.body.fields[0u64].key
+    let .Str(col_name) = req.body.fields[0u64].value else { return }
+    if cmd == "insert" {
+        let col = mvcc_db.ensure_collection(col_name)
+        defer mongoblood.mql.MvccCollection.release(move col)
+        if req.body.get_cloned("documents") is .Some(.Array(arr)) {
+            for i in 0..arr.len() {
+                if arr[i] is .Doc(d) { let _ = try col.upsert_doc(d) }
+            }
+        }
+        if req.doc_seq_id == "documents" {
+            for i in 0..req.doc_seq_raw.len() {
+                if (try mongoblood.bson.decode_doc(req.doc_seq_raw[i])) is .Ok(d) {
+                    let _ = try col.upsert_doc(d)
+                }
+            }
+        }
+    } else if cmd == "delete" {
+        if mvcc_db.get_collection(col_name) is .Some(col) {
+            defer mongoblood.mql.MvccCollection.release(move col)
+            if req.body.get_cloned("deletes") is .Some(.Array(dels)) {
+                for i in 0..dels.len() {
+                    if dels[i] is .Doc(dd) {
+                        if dd.get_cloned("q") is .Some(.Doc(qd)) {
+                            if qd.get_cloned("_id") is .Some(idv) {
+                                let _ = col.delete_by_id(idv)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn encode_reply_for_req(req: WireRequest, server_req_id: i32, reply: mongoblood.bson.Document) -> Vec<u8> {
+    let use_crc = (req.flag_bits & FLAG_CHECKSUM_PRESENT) != 0u32
+    if req.header.op_code == OP_QUERY {
+        encode_op_reply(server_req_id, req.header.request_id, reply)
+    } else {
+        encode_op_msg(server_req_id, req.header.request_id, reply, "", [], use_crc)
+    }
+}
+
+priv fn forward_to_upstream(
+    mut upstream_opt: Option<mongoblood.cdc.OpMsgClient>,
+    frame: [u8],
+    cfg: ProxyConfig,
+    metrics: ProxyMetrics,
+) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Dns, std.tasks.Tasks } {
+    // Lazily dial persistent upstream `mongod` connection on first OLTP request
+    if upstream_opt is .None {
+        let cli = mongoblood.cdc.OpMsgClient.connect(
+            cfg.upstream_host,
+            cfg.upstream_port,
+            cfg.upstream_checksum,
+            cfg.server.read_timeout_ns,
+            cfg.server.max_message_len,
+        ) catch {
+            _ => { metrics.inc_upstream_err(); return .None }
+        }
+        if cfg.upstream_auth_token is .Some(tok) {
+            cli.authenticate_token(tok, "admin") catch {
+                _ => {
+                    mongoblood.cdc.OpMsgClient.close(move cli)
+                    metrics.inc_upstream_err()
+                    return .None
+                }
+            }
+        }
+        let prev = std.mem.replace(mut upstream_opt, .Some(move cli))
+        if move prev is .Some(old) { mongoblood.cdc.OpMsgClient.close(move old) }
+    }
+
+    let taken = std.mem.take(mut upstream_opt)
+    if move taken is .Some(cli) {
+        let res = try cli.roundtrip_frame(frame)
+        match move res {
+            .Ok(raw_reply) => {
+                let prev = std.mem.replace(mut upstream_opt, .Some(move cli))
+                if move prev is .Some(old) { mongoblood.cdc.OpMsgClient.close(move old) }
+                return .Some(move raw_reply)
+            }
+            .Err(_) => {
+                mongoblood.cdc.OpMsgClient.close(move cli)
+                metrics.inc_upstream_err()
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+/// Handle one client TCP connection on the Smart HTAP Proxy Router!
+pub fn handle_proxy_connection(
+    mvcc_db: mongoblood.mql.MvccDatabase,
+    move client_fd: std.os.Fd,
+    cfg: ProxyConfig,
+    metrics: ProxyMetrics,
+) needs { std.sys.Net, std.sys.Dns, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move client_fd)
+    let upstream_opt: Option<mongoblood.cdc.OpMsgClient> = .None
+    defer close_upstream_opt(move upstream_opt)
+
+    let rx = std.bytes.Bytes.with_capacity(65_536u64)
+    let next_id: i32 = 1i32
+    let conn = ConnState.for_config(cfg.server)
+
+    while true {
+        while rx.len() < 16u64 {
+            let n = recv_bounded(client_fd, mut rx, 65_536u64, cfg.server.read_timeout_ns) catch {
+                std.sys.IoError { .. } => return
+                std.tasks.Timeout {} => return
+            }
+            if n == 0u64 { return }
+        }
+        let hdr = parse_header(rx.view_of(), cfg.server.max_message_len) catch { _ => return }
+        let mlen = hdr.message_len.to_u64()
+        while rx.len() < mlen {
+            let need = mlen - rx.len()
+            let n = recv_bounded(client_fd, mut rx, std.num.max(need, 4096u64), cfg.server.read_timeout_ns) catch {
+                std.sys.IoError { .. } => return
+                std.tasks.Timeout {} => return
+            }
+            if n == 0u64 { return }
+        }
+
+        let frame_slice = rx.view_of()[0..mlen]
+        let req = parse_request(frame_slice, cfg.server.max_message_len) catch { _ => return }
+        let mirrored = mvcc_db.collection_names()
+        let route = classify_route(req, mirrored.view_of(), cfg)
+
+        let reply_bytes: Vec<u8> = match route {
+            .LocalHandshake => {
+                metrics.inc_local()
+                let rep = handle_proxy_local(mvcc_db, req, cfg, mut conn, metrics)
+                encode_reply_for_req(req, next_id, rep)
+            }
+            .MongoBloodOlap => {
+                if !conn.authenticated {
+                    encode_reply_for_req(req, next_id, err_doc(13i32, "not authorized (authenticate first)"))
+                } else {
+                    match handle_proxy_olap(mvcc_db, req, cfg) {
+                        .Some(rep) => {
+                            metrics.inc_olap()
+                            encode_reply_for_req(req, next_id, rep)
+                        }
+                        .None => {
+                            // Automatic safe fallback to upstream `mongod`!
+                            metrics.inc_fallback()
+                            metrics.inc_oltp()
+                            match forward_to_upstream(mut upstream_opt, frame_slice, cfg, metrics) {
+                                .Some(raw_rep) => raw_rep
+                                .None => encode_reply_for_req(req, next_id, err_doc(6i32, "upstream mongod unreachable"))
+                            }
+                        }
+                    }
+                }
+            }
+            .UpstreamOltp => {
+                if !conn.authenticated {
+                    encode_reply_for_req(req, next_id, err_doc(13i32, "not authorized (authenticate first)"))
+                } else {
+                    metrics.inc_oltp()
+                    match forward_to_upstream(mut upstream_opt, frame_slice, cfg, metrics) {
+                        .Some(raw_rep) => {
+                            if cfg.mirror_writes_inline {
+                                mirror_write_to_mvcc(mvcc_db, req)
+                            }
+                            raw_rep
+                        }
+                        .None => encode_reply_for_req(req, next_id, err_doc(6i32, "upstream mongod unreachable"))
+                    }
+                }
+            }
+        }
+
+        next_id += 1i32
+        rx.consume(mlen)
+        std.sys.Net.send(client_fd, reply_bytes) catch { _ => return }
+        if conn.auth_failures >= MAX_AUTH_FAILURES { return }
+    }
+}
+
+priv fn close_upstream_opt(move u: Option<mongoblood.cdc.OpMsgClient>) needs { std.sys.Net } {
+    if move u is .Some(cli) {
+        mongoblood.cdc.OpMsgClient.close(move cli)
+    }
+}
+
+/// Start the concurrent Smart `OP_MSG` HTAP Proxy Router listening on `127.0.0.1:<listen_port>`.
+/// Uses a bounded 64-worker pool (`Channel<Fd>`) completely isolated from `mvcc_db`'s bounded OLAP pool!
+pub fn serve_proxy_tcp(
+    mvcc_db: mongoblood.mql.MvccDatabase,
+    listen_port: u16,
+    cfg: ProxyConfig,
+    metrics: ProxyMetrics,
+    max_connections: u64 = 0u64,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { WireError } {
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr.LOCALHOST,
+        port: listen_port,
+    }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch {
+        e => fail .Io { msg: "$e" }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let actual_port = std.sys.Net.local_port(listener) catch { _ => listen_port }
+    let _ = try std.sys.Stdio.write_out(
+        "MongoBlood Smart HTAP Proxy listening on 127.0.0.1:$actual_port -> OLTP ${cfg.upstream_host}:${cfg.upstream_port}, OLAP MVCC(pool=${mvcc_db.olap_concurrency})\n"
+    )
+
+    let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64u64)
+    defer std.sync.Channel.close_drain(move ch) { move fd => std.sys.Net.close_quiet(move fd) }
+
+    let workers: u64 = if max_connections > 0u64 && max_connections < 64u64 { max_connections } else { 64u64 }
+    let init_ch: std.sync.Channel<(mongoblood.mql.MvccDatabase, ProxyMetrics)> = std.sync.Channel.new(workers)
+    defer std.sync.Channel.close_drain(move init_ch) { move pair =>
+        let (d, m) = move pair
+        mongoblood.mql.MvccDatabase.release(move d)
+        ProxyMetrics.release(move m)
+    }
+    for _ in 0..workers {
+        let pair = (mvcc_db.share(), metrics.share())
+        match init_ch.try_send(move pair) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                let (d, m) = move item
+                mongoblood.mql.MvccDatabase.release(move d)
+                ProxyMetrics.release(move m)
+            }
+        }
+    }
+    let accept_err = ""
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity<std.tasks.Task<(), std.tasks.NoError>>(workers)
+        for _ in 0..workers {
+            let t = fork {
+                if (try init_ch.recv()) is .Ok(pair) {
+                    let (wdb, wm) = move pair
+                    defer mongoblood.mql.MvccDatabase.release(move wdb)
+                    defer ProxyMetrics.release(move wm)
+                    while true {
+                        let cfd = ch.recv() catch { _ => break }
+                        handle_proxy_connection(wdb, move cfd, cfg, wm)
+                    }
+                }
+            }
+            tasks.push(move t)
+        }
+
+        let handled: u64 = 0u64
+        while max_connections == 0u64 || handled < max_connections {
+            let client = std.sys.Net.accept(listener) catch {
+                e => { accept_err = "$e"; break }
+            }
+            match ch.send(move client) {
+                .Ok(_) => {}
+                .Err(.Closed { item }) | .Err(.Full { item }) => {
+                    std.sys.Net.close_quiet(move item)
+                    break
+                }
+            }
+            handled += 1u64
+        }
+        std.sync.Channel.close(ch)
+        for t in move tasks {
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+    if !accept_err.is_empty() {
+        fail .Io { msg: move accept_err }
+    }
+}

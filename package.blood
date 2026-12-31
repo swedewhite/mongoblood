@@ -1,0 +1,6 @@
+Package {
+    name: "mongoblood"
+    version: "0.1.0"
+    entry: "mongoblood.main"
+    deps: [Dep { name: "parquet", source: .Blood }, Dep { name: "sketch", source: .Blood }, Dep { name: "bitmap", source: .Blood }, Dep { name: "regex", source: .Blood }]
+}

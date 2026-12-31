@@ -1,0 +1,849 @@
+/// MongoDB Wire Protocol (`OP_MSG` 2013 + legacy `OP_QUERY` 2004 / `OP_REPLY` 1) Server.
+///
+/// Supports standard MongoDB driver & `mongosh` commands directly over TCP (`std.sys.Net`):
+/// - Handshake & introspection: `hello`, `isMaster`/`ismaster`, `ping`, `buildInfo`, `listCollections`, `authenticate`
+/// - Operational CRUD: `insert` (Kind-0 array & Kind-1 Document Sequence), `find`, `delete`, `count`, `createIndexes`
+/// - HTAP Analytics: `aggregate`, `compact` (flush OpStore -> Firebolt-F3/Vortex `.f3v` segment), `explain`
+///
+/// Security hardenings:
+/// - Verifies `OP_MSG` CRC-32C (`FLAG_CHECKSUM_PRESENT`) via hardware-accelerated `std.hash.crc32c`
+/// - Enforces strict message, section, BSON document (16 MiB), and write-batch size caps
+/// - Concurrent bounded TCP server (`scope(max_concurrency = 64)`) with `Shared<Mutex<Database>>`
+///   releasing the DB mutex during all network I/O
+/// - Per-frame socket read timeouts (`with_timeout`) to prevent slow-loris connection pinning
+/// - Optional constant-time token authentication (`std.Redacted<str>.eq_str`) with brute-force disconnect cap
+namespace mongoblood.wire
+
+pub const OP_REPLY: i32 = 1i32
+pub const OP_QUERY: i32 = 2004i32
+pub const OP_MSG: i32 = 2013i32
+
+pub const FLAG_CHECKSUM_PRESENT: u32 = 1u32
+pub const FLAG_MORE_TO_COME: u32 = 2u32
+pub const FLAG_REQUIRED_MASK: u32 = 0x0000_FFFFu32
+pub const FLAG_KNOWN_REQUIRED_MASK: u32 = 0x0000_0003u32
+
+pub const MAX_WIRE_MESSAGE_LEN: u64 = 48_000_000u64
+pub const MAX_WIRE_SECTIONS: u64 = 16u64
+pub const MAX_INSERT_BATCH: u64 = 100_000u64
+pub const MAX_AUTH_FAILURES: u64 = 5u64
+pub const DEFAULT_READ_TIMEOUT_NS: u64 = 30_000_000_000u64
+
+@derive(Eq, Show)
+pub enum WireError {
+    Truncated { need: u64, have: u64 }
+    InvalidHeader { msg: str }
+    ChecksumMismatch { expected: u32, actual: u32 }
+    UnsupportedOpcode { opcode: i32 }
+    MalformedBody { msg: str }
+    Io { msg: str }
+}
+
+/// Security & resource configuration for the MongoBlood `OP_MSG` server.
+pub struct ServerConfig {
+    pub max_message_len: u64 = MAX_WIRE_MESSAGE_LEN
+    pub read_timeout_ns: u64 = DEFAULT_READ_TIMEOUT_NS
+    pub query_limits: mongoblood.mql.QueryLimits = mongoblood.mql.QueryLimits {}
+    /// Optional shared bearer token required via `{ authenticate: 1, token: "..." }` before data commands.
+    /// Stored in `std.Redacted<str>` so it is redacted from logs and compared in constant time.
+    pub auth_token: Option<std.Redacted<str>> = .None
+}
+
+/// Per-connection authentication state.
+@derive(Copy, Eq, Show)
+pub struct ConnState {
+    pub authenticated: bool = true
+    pub auth_failures: u64 = 0u64
+}
+
+pub fn ConnState.for_config(cfg: ServerConfig) -> ConnState {
+    ConnState {
+        authenticated: cfg.auth_token is .None,
+        auth_failures: 0u64,
+    }
+}
+
+/// 16-byte MongoDB Wire Protocol message header (little-endian).
+@derive(Copy, Eq, Show)
+pub struct MsgHeader {
+    pub message_len: i32
+    pub request_id: i32
+    pub response_to: i32
+    pub op_code: i32
+}
+
+/// Parsed inbound `OP_MSG` or legacy `OP_QUERY` request.
+pub struct WireRequest {
+    pub header: MsgHeader
+    pub flag_bits: u32
+    pub body: mongoblood.bson.Document
+    /// Optional Kind-1 Document Sequence payload (e.g. bulk `insert` `documents` sequence).
+    pub doc_seq_id: str
+    pub doc_seq_raw: Vec<Vec<u8>>
+}
+
+/// Parse a 16-byte MongoDB `MsgHeader` with bounded message length.
+pub fn parse_header(buf: [u8], max_message_len: u64 = MAX_WIRE_MESSAGE_LEN) -> MsgHeader fails { WireError } {
+    if buf.len() < 16u64 {
+        fail .Truncated { need: 16u64, have: buf.len() }
+    }
+    let message_len = std.bytes.load_i32_le(buf, 0u64)
+    let request_id = std.bytes.load_i32_le(buf, 4u64)
+    let response_to = std.bytes.load_i32_le(buf, 8u64)
+    let op_code = std.bytes.load_i32_le(buf, 12u64)
+    if message_len < 16i32 || message_len.to_u64() > max_message_len {
+        fail .InvalidHeader { msg: "invalid messageLength $message_len" }
+    }
+    MsgHeader { message_len, request_id, response_to, op_code }
+}
+
+/// Parse a complete MongoDB Wire Protocol frame (`OP_MSG` or legacy `OP_QUERY`).
+/// Verifies CRC-32C when `FLAG_CHECKSUM_PRESENT` is set and enforces strict section/BSON limits.
+pub fn parse_request(frame: [u8], max_message_len: u64 = MAX_WIRE_MESSAGE_LEN) -> WireRequest fails { WireError } {
+    let hdr = parse_header(frame, max_message_len)?
+    let mlen = hdr.message_len.to_u64()
+    if frame.len() < mlen {
+        fail .Truncated { need: mlen, have: frame.len() }
+    }
+
+    if hdr.op_code == OP_MSG {
+        if mlen < 21u64 { fail .InvalidHeader { msg: "OP_MSG too short" } }
+        let flag_bits = std.bytes.load_u32_le(frame, 16u64)
+        let unknown_required = (flag_bits & FLAG_REQUIRED_MASK) & ~FLAG_KNOWN_REQUIRED_MASK
+        if unknown_required != 0u32 {
+            fail .InvalidHeader { msg: "unsupported required OP_MSG flag bits $flag_bits" }
+        }
+        let end = if (flag_bits & FLAG_CHECKSUM_PRESENT) != 0u32 {
+            if mlen < 25u64 { fail .InvalidHeader { msg: "OP_MSG with checksum too short" } }
+            let body_end = mlen - 4u64
+            let expected_crc = std.bytes.load_u32_le(frame, body_end)
+            let actual_crc = std.hash.crc32c(frame[0..body_end])
+            if actual_crc != expected_crc {
+                fail .ChecksumMismatch { expected: expected_crc, actual: actual_crc }
+            }
+            body_end
+        } else {
+            mlen
+        }
+        let pos: u64 = 20u64
+        let body = mongoblood.bson.Document.new()
+        let has_body = false
+        let doc_seq_id = ""
+        let doc_seq_raw: Vec<Vec<u8>> = []
+        let section_count: u64 = 0u64
+
+        while pos < end {
+            section_count += 1u64
+            if section_count > MAX_WIRE_SECTIONS {
+                fail .MalformedBody { msg: "OP_MSG exceeded max sections ($MAX_WIRE_SECTIONS)" }
+            }
+            let kind = frame[pos]
+            pos += 1u64
+            if kind == 0u8 {
+                if has_body { fail .MalformedBody { msg: "duplicate OP_MSG Kind-0 body section" } }
+                if pos + 4u64 > end { fail .MalformedBody { msg: "truncated Kind-0 BSON len" } }
+                let dlen_i32 = std.bytes.load_i32_le(frame, pos)
+                if dlen_i32 < 5i32 { fail .MalformedBody { msg: "invalid Kind-0 BSON len" } }
+                let dlen = dlen_i32.to_u64()
+                if dlen > mongoblood.bson.MAX_BSON_DOC_SIZE || pos + dlen > end {
+                    fail .MalformedBody { msg: "invalid or oversized Kind-0 BSON len $dlen" }
+                }
+                body = mongoblood.bson.decode_doc(frame[pos..pos + dlen]) catch {
+                    e => fail .MalformedBody { msg: "$e" }
+                }
+                has_body = true
+                pos += dlen
+            } else if kind == 1u8 {
+                if pos + 4u64 > end { fail .MalformedBody { msg: "truncated Kind-1 section len" } }
+                let slen_i32 = std.bytes.load_i32_le(frame, pos)
+                if slen_i32 < 5i32 { fail .MalformedBody { msg: "invalid Kind-1 section len" } }
+                let slen = slen_i32.to_u64()
+                if pos + slen > end { fail .MalformedBody { msg: "invalid Kind-1 section len" } }
+                let sec_end = pos + slen
+                let id_start = pos + 4u64
+                let id_end = std.bytes.find_byte(frame, id_start, sec_end, 0u8)
+                if id_end >= sec_end { fail .MalformedBody { msg: "missing Kind-1 identifier NUL" } }
+                doc_seq_id = std.text.from_utf8_slice(frame[id_start..id_end]) catch {
+                    _ => fail .MalformedBody { msg: "invalid Kind-1 utf-8 identifier" }
+                }
+                let dpos = id_end + 1u64
+                while dpos < sec_end {
+                    if doc_seq_raw.len() >= MAX_INSERT_BATCH {
+                        fail .MalformedBody { msg: "Kind-1 sequence exceeded MAX_INSERT_BATCH ($MAX_INSERT_BATCH)" }
+                    }
+                    if dpos + 4u64 > sec_end { fail .MalformedBody { msg: "truncated Kind-1 doc len" } }
+                    let dlen_i32 = std.bytes.load_i32_le(frame, dpos)
+                    if dlen_i32 < 5i32 { fail .MalformedBody { msg: "invalid Kind-1 doc len" } }
+                    let dlen = dlen_i32.to_u64()
+                    if dlen > mongoblood.bson.MAX_BSON_DOC_SIZE || dpos + dlen > sec_end {
+                        fail .MalformedBody { msg: "invalid or oversized Kind-1 doc len $dlen" }
+                    }
+                    doc_seq_raw.push(frame[dpos..dpos + dlen].to_vec())
+                    dpos += dlen
+                }
+                pos = sec_end
+            } else {
+                fail .MalformedBody { msg: "unknown OP_MSG section kind $kind" }
+            }
+        }
+        if !has_body { fail .MalformedBody { msg: "OP_MSG missing Kind-0 body section" } }
+        return WireRequest { header: hdr, flag_bits, body: move body, doc_seq_id: move doc_seq_id, doc_seq_raw: move doc_seq_raw }
+    }
+
+    if hdr.op_code == OP_QUERY {
+        // Legacy OP_QUERY: 4B flags + cstring fullCollectionName + 4B numberToSkip + 4B numberToReturn + BSON query
+        if mlen < 30u64 { fail .InvalidHeader { msg: "OP_QUERY too short" } }
+        let ns_end = std.bytes.find_byte(frame, 20u64, mlen, 0u8)
+        if ns_end >= mlen { fail .MalformedBody { msg: "OP_QUERY missing namespace NUL" } }
+        let qpos = ns_end + 1u64 + 8u64
+        if qpos + 5u64 > mlen { fail .MalformedBody { msg: "OP_QUERY truncated query doc" } }
+        let dlen_i32 = std.bytes.load_i32_le(frame, qpos)
+        if dlen_i32 < 5i32 { fail .MalformedBody { msg: "OP_QUERY invalid doc len" } }
+        let dlen = dlen_i32.to_u64()
+        if dlen > mongoblood.bson.MAX_BSON_DOC_SIZE || qpos + dlen > mlen {
+            fail .MalformedBody { msg: "OP_QUERY invalid or oversized doc len" }
+        }
+        let body = mongoblood.bson.decode_doc(frame[qpos..qpos + dlen]) catch {
+            e => fail .MalformedBody { msg: "$e" }
+        }
+        return WireRequest { header: hdr, flag_bits: 0u32, body: move body, doc_seq_id: "", doc_seq_raw: [] }
+    }
+
+    fail .UnsupportedOpcode { opcode: hdr.op_code }
+}
+
+/// Encode an `OP_MSG` frame (Kind-0 body + optional Kind-1 Document Sequence + optional CRC-32C checksum).
+pub fn encode_op_msg(
+    request_id: i32,
+    response_to: i32,
+    body: mongoblood.bson.Document,
+    doc_seq_id: str = "",
+    doc_seq_raw: [Vec<u8>] = [],
+    with_checksum: bool = false,
+) -> Vec<u8> {
+    let raw_body = mongoblood.bson.encode_doc(body)
+    let out = std.bytes.Bytes.with_capacity(25u64 + raw_body.len() + 64u64)
+    out.push_u32_le(0u32) // messageLength patched at end
+    out.push_u32_le(request_id.to_u32())
+    out.push_u32_le(response_to.to_u32())
+    out.push_u32_le(OP_MSG.to_u32())
+    out.push_u32_le(if with_checksum { FLAG_CHECKSUM_PRESENT } else { 0u32 })
+    // Section Kind 0: body
+    out.push_byte(0u8)
+    out.push_bytes(raw_body)
+    // Optional Section Kind 1: document sequence
+    if !doc_seq_id.is_empty() && !doc_seq_raw.is_empty() {
+        out.push_byte(1u8)
+        let sec_pos = out.len()
+        out.push_u32_le(0u32)
+        out.push_str(doc_seq_id)
+        out.push_byte(0u8)
+        for i in 0..doc_seq_raw.len() {
+            out.push_bytes(doc_seq_raw[i])
+        }
+        let sec_len = (out.len() - sec_pos).to_u32()
+        out.put_u32_le(sec_pos, sec_len)
+    }
+    if with_checksum {
+        let total_len = (out.len() + 4u64).to_u32()
+        out.put_u32_le(0u64, total_len)
+        let crc = std.hash.crc32c(out.view_of())
+        out.push_u32_le(crc)
+    } else {
+        let total_len = out.len().to_u32()
+        out.put_u32_le(0u64, total_len)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode a legacy `OP_REPLY` frame (for `OP_QUERY` `isMaster`/`hello` compatibility).
+pub fn encode_op_reply(request_id: i32, response_to: i32, reply_doc: mongoblood.bson.Document) -> Vec<u8> {
+    let raw_body = mongoblood.bson.encode_doc(reply_doc)
+    let out = std.bytes.Bytes.with_capacity(36u64 + raw_body.len())
+    out.push_u32_le(0u32)
+    out.push_u32_le(request_id.to_u32())
+    out.push_u32_le(response_to.to_u32())
+    out.push_u32_le(OP_REPLY.to_u32())
+    out.push_u32_le(0u32) // responseFlags
+    out.push_u64_le(0u64) // cursorID
+    out.push_u32_le(0u32) // startingFrom
+    out.push_u32_le(1u32) // numberReturned = 1
+    out.push_bytes(raw_body)
+    out.put_u32_le(0u64, out.len().to_u32())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ============================================================================
+// MongoDB Command Dispatcher (binds `OP_MSG` directly to `mongoblood.mql.Database`)
+// ============================================================================
+
+priv fn ok_doc() -> mongoblood.bson.Document {
+    let d = mongoblood.bson.Document.new()
+    d.push("ok", .Double(1.0))
+    d
+}
+
+priv fn err_doc(code: i32, msg: str) -> mongoblood.bson.Document {
+    let d = mongoblood.bson.Document.new()
+    d.push("ok", .Double(0.0))
+    d.push("code", .Int32(code))
+    d.push("errmsg", .Str(msg.clone()))
+    d
+}
+
+priv fn cursor_doc(ns: str, move batch: Vec<mongoblood.bson.Document>) -> mongoblood.bson.Document {
+    let vals = Vec.with_capacity<mongoblood.bson.Value>(batch.len())
+    for doc in move batch { vals.push(.Doc(move doc)) }
+    let cur = mongoblood.bson.Document.new()
+    cur.push("id", .Int64(0))
+    cur.push("ns", .Str(ns.clone()))
+    cur.push("firstBatch", .Array(move vals))
+    let reply = mongoblood.bson.Document.new()
+    reply.push("cursor", .Doc(move cur))
+    reply.push("ok", .Double(1.0))
+    reply
+}
+
+/// Dispatch one parsed MongoDB command request with default (unauthenticated) `ServerConfig`.
+pub fn dispatch_command(mut db: mongoblood.mql.Database, req: WireRequest) -> mongoblood.bson.Document {
+    let cfg = ServerConfig {}
+    let conn = ConnState { authenticated: true, auth_failures: 0u64 }
+    dispatch_command_secure(mut db, req, cfg, mut conn)
+}
+
+/// Dispatch one parsed MongoDB command request enforcing `ServerConfig` authentication & `QueryLimits`.
+pub fn dispatch_command_secure(
+    mut db: mongoblood.mql.Database,
+    req: WireRequest,
+    cfg: ServerConfig,
+    mut conn: ConnState,
+) -> mongoblood.bson.Document {
+    if req.body.fields.is_empty() {
+        return err_doc(2i32, "empty command document")
+    }
+    let cmd = req.body.fields[0u64].key
+    let cmd_arg = req.body.fields[0u64].value
+
+    // 1. Pre-auth handshake & authentication commands
+    if cmd == "hello" || cmd == "isMaster" || cmd == "ismaster" {
+        let d = mongoblood.bson.Document.new()
+        d.push("isWritablePrimary", .Bool(true))
+        d.push("ismaster", .Bool(true))
+        d.push("maxBsonObjectSize", .Int32(16_777_216i32))
+        d.push("maxMessageSizeBytes", .Int32(cfg.max_message_len.to_i32()))
+        d.push("maxWriteBatchSize", .Int32(MAX_INSERT_BATCH.to_i32()))
+        d.push("minWireVersion", .Int32(0i32))
+        d.push("maxWireVersion", .Int32(21i32))
+        d.push("readOnly", .Bool(false))
+        d.push("authRequired", .Bool(cfg.auth_token is .Some(_)))
+        d.push("ok", .Double(1.0))
+        return d
+    }
+    if cmd == "ping" {
+        return ok_doc()
+    }
+    if cmd == "authenticate" {
+        match cfg.auth_token {
+            .None => {
+                conn.authenticated = true
+                conn.auth_failures = 0u64
+                return ok_doc()
+            }
+            .Some(secret) => {
+                let cand: str = match req.body.get_cloned("token") {
+                    .Some(.Str(s)) => s
+                    _ => match req.body.get_cloned("key") {
+                        .Some(.Str(s)) => s
+                        _ => ""
+                    }
+                }
+                if !cand.is_empty() && secret.eq_str(cand) {
+                    conn.authenticated = true
+                    conn.auth_failures = 0u64
+                    return ok_doc()
+                }
+                conn.authenticated = false
+                conn.auth_failures += 1u64
+                return err_doc(18i32, "Authentication failed")
+            }
+        }
+    }
+
+    // 2. Enforce authentication on every data & metadata command when `auth_token` is configured!
+    if !conn.authenticated {
+        return err_doc(13i32, "not authorized (authenticate first)")
+    }
+
+    if cmd == "buildInfo" || cmd == "buildinfo" {
+        let d = mongoblood.bson.Document.new()
+        d.push("version", .Str("7.0.0-mongoblood"))
+        d.push("engine", .Str("MongoBlood HTAP (BSON + Firebolt-F3/Vortex + Parquet + Iceberg)"))
+        d.push("ok", .Double(1.0))
+        return d
+    }
+    if cmd == "listCollections" {
+        let names = db.collection_names()
+        let batch: Vec<mongoblood.bson.Document> = []
+        for i in 0..names.len() {
+            let cd = mongoblood.bson.Document.new()
+            cd.push("name", .Str(names[i].clone()))
+            cd.push("type", .Str("collection"))
+            batch.push(move cd)
+        }
+        return cursor_doc("${db.name}.$$cmd.listCollections", move batch)
+    }
+
+    // Collection-scoped commands
+    let .Str(col_name) = cmd_arg else {
+        return err_doc(59i32, "unknown or malformed command: $cmd")
+    }
+    if col_name.is_empty() || col_name.len() > 255u64 {
+        return err_doc(73i32, "invalid collection name")
+    }
+
+    if cmd == "insert" {
+        let kind0_len: u64 = match req.body.get_cloned("documents") {
+            .Some(.Array(xs)) => xs.len()
+            _ => 0u64
+        }
+        let kind1_len: u64 = if req.doc_seq_id == "documents" { req.doc_seq_raw.len() } else { 0u64 }
+        if kind0_len + kind1_len > MAX_INSERT_BATCH {
+            return err_doc(16i32, "insert batch exceeds maxWriteBatchSize ($MAX_INSERT_BATCH)")
+        }
+        let sort_key = match req.body.get_cloned("sortKey") {
+            .Some(.Str(sk)) => sk
+            _ => "_id"
+        }
+        db.ensure_collection(col_name, sort_key)
+        let .Some(slot) = db.collections.index_of_str_opt(col_name) else {
+            return err_doc(26i32, "collection not found")
+        }
+        let inserted: i64 = 0
+        let err_code: i32 = 0i32
+        let err_msg = ""
+        db.collections.with_value_mut(slot) { mut col =>
+            // Kind-0 `documents: [...]`
+            if req.body.get_cloned("documents") is .Some(.Array(docs_arr)) {
+                for i in 0..docs_arr.len() {
+                    if docs_arr[i] is .Doc(d) {
+                        match try col.insert_doc(d) {
+                            .Ok(_) => inserted += 1
+                            .Err(e) => {
+                                err_code = match e {
+                                    .DocumentTooLarge { .. } => 10334i32
+                                    .DuplicateKey { .. } => 11000i32
+                                    _ => 2i32
+                                }
+                                err_msg = "$e"
+                            }
+                        }
+                    }
+                }
+            }
+            // Kind-1 Document Sequence (used by official MongoDB drivers!)
+            if req.doc_seq_id == "documents" {
+                for i in 0..req.doc_seq_raw.len() {
+                    match try col.insert_raw(req.doc_seq_raw[i]) {
+                        .Ok(_) => inserted += 1
+                        .Err(e) => {
+                            err_code = match e {
+                                .DocumentTooLarge { .. } => 10334i32
+                                .DuplicateKey { .. } => 11000i32
+                                _ => 2i32
+                            }
+                            err_msg = "$e"
+                        }
+                    }
+                }
+            }
+        }
+        if !err_msg.is_empty() && inserted == 0 {
+            return err_doc(err_code, err_msg)
+        }
+        let d = mongoblood.bson.Document.new()
+        d.push("n", .Int64(inserted))
+        d.push("ok", .Double(1.0))
+        return d
+    }
+
+    if cmd == "find" {
+        let .Some(slot) = db.collections.index_of_str_opt(col_name) else {
+            return cursor_doc("${db.name}.$col_name", [])
+        }
+        let filter: mongoblood.mql.Filter = match req.body.get_cloned("filter") {
+            .Some(.Doc(fd)) => mongoblood.mql.parse_filter_doc(fd) catch { e => return err_doc(2i32, "$e") }
+            _ => .All
+        }
+        let req_limit = match req.body.get_cloned("limit") {
+            .Some(v) => {
+                let n = v.as_i64() ?? 0
+                if n > 0 { n.to_u64() } else { 0u64 }
+            }
+            .None => 0u64
+        }
+        // Cap unbounded wire `find` responses at `cfg.query_limits.max_output_docs`
+        let effective_limit = if req_limit == 0u64 {
+            cfg.query_limits.max_output_docs
+        } else {
+            std.num.min(req_limit, cfg.query_limits.max_output_docs)
+        }
+        let batch: Vec<mongoblood.bson.Document> = []
+        let fail_msg = ""
+        db.collections.with_value_mut(slot) { mut col =>
+            match try col.find(filter, effective_limit) {
+                .Ok((docs, _)) => batch = move docs
+                .Err(e) => fail_msg = "$e"
+            }
+        }
+        if !fail_msg.is_empty() { return err_doc(2i32, fail_msg) }
+        return cursor_doc("${db.name}.$col_name", move batch)
+    }
+
+    if cmd == "aggregate" {
+        let .Some(slot) = db.collections.index_of_str_opt(col_name) else {
+            return cursor_doc("${db.name}.$col_name", [])
+        }
+        let .Some(.Array(pvals)) = req.body.get_cloned("pipeline") else {
+            return err_doc(14i32, "aggregate requires pipeline array")
+        }
+        let stages = mongoblood.mql.parse_pipeline_values(pvals.view_of()) catch {
+            e => return err_doc(2i32, "$e")
+        }
+        let batch: Vec<mongoblood.bson.Document> = []
+        let fail_msg = ""
+        db.collections.with_value_mut(slot) { mut col =>
+            match try col.aggregate_with_explain(stages.view_of(), .None, cfg.query_limits) {
+                .Ok((docs, _)) => batch = move docs
+                .Err(e) => fail_msg = "$e"
+            }
+        }
+        if !fail_msg.is_empty() { return err_doc(2i32, fail_msg) }
+        return cursor_doc("${db.name}.$col_name", move batch)
+    }
+
+    if cmd == "explain" {
+        let .Some(slot) = db.collections.index_of_str_opt(col_name) else {
+            return err_doc(26i32, "collection not found: $col_name")
+        }
+        let .Some(.Array(pvals)) = req.body.get_cloned("pipeline") else {
+            return err_doc(14i32, "explain requires pipeline array")
+        }
+        let stages = mongoblood.mql.parse_pipeline_values(pvals.view_of()) catch {
+            e => return err_doc(2i32, "$e")
+        }
+        let rep_doc = mongoblood.bson.Document.new()
+        let fail_msg = ""
+        db.collections.with_value_mut(slot) { mut col =>
+            match try col.aggregate_with_explain(stages.view_of(), .None, cfg.query_limits) {
+                .Ok((_, exp)) => {
+                    rep_doc.push("collection", .Str(exp.collection))
+                    rep_doc.push("strategy", .Str(exp.strategy.label()))
+                    rep_doc.push("segmentsCount", .Int64(exp.segments_count.to_i64()))
+                    rep_doc.push("totalGranules", .Int64(exp.prune_stats.total_granules.to_i64()))
+                    rep_doc.push("prunedBySparse", .Int64(exp.prune_stats.pruned_by_sparse.to_i64()))
+                    rep_doc.push("prunedByZoneMap", .Int64(exp.prune_stats.pruned_by_zonemap.to_i64()))
+                    rep_doc.push("prunedByBloom", .Int64(exp.prune_stats.pruned_by_bloom.to_i64()))
+                    rep_doc.push("scannedGranules", .Int64(exp.prune_stats.scanned_granules.to_i64()))
+                    rep_doc.push("deltaRowsScanned", .Int64(exp.delta_rows_scanned.to_i64()))
+                    rep_doc.push("encodings", .Str(exp.encodings))
+                    rep_doc.push("resultRows", .Int64(exp.result_rows.to_i64()))
+                    rep_doc.push("elapsedNs", .Int64(exp.elapsed_ns.to_i64()))
+                    rep_doc.push("ok", .Double(1.0))
+                }
+                .Err(e) => fail_msg = "$e"
+            }
+        }
+        if !fail_msg.is_empty() { return err_doc(2i32, fail_msg) }
+        return rep_doc
+    }
+
+    if cmd == "compact" {
+        let .Some(slot) = db.collections.index_of_str_opt(col_name) else {
+            return err_doc(26i32, "collection not found: $col_name")
+        }
+        let compacted_rows: u64 = 0u64
+        let segs_cnt: u64 = 0u64
+        let encs = ""
+        db.collections.with_value_mut(slot) { mut col =>
+            if req.body.get_cloned("sortKey") is .Some(.Str(sk)) {
+                col.sort_key = sk
+            }
+            compacted_rows = col.compact(true)
+            segs_cnt = col.segments.len()
+            if !col.segments.is_empty() {
+                encs = col.segments[segs_cnt - 1u64].describe_encodings()
+            }
+        }
+        let d = mongoblood.bson.Document.new()
+        d.push("compactedRows", .Int64(compacted_rows.to_i64()))
+        d.push("segments", .Int64(segs_cnt.to_i64()))
+        d.push("encodings", .Str(move encs))
+        d.push("ok", .Double(1.0))
+        return d
+    }
+
+    if cmd == "count" {
+        let .Some(slot) = db.collections.index_of_str_opt(col_name) else {
+            let d = mongoblood.bson.Document.new()
+            d.push("n", .Int64(0))
+            d.push("ok", .Double(1.0))
+            return d
+        }
+        let filter: mongoblood.mql.Filter = match req.body.get_cloned("query") {
+            .Some(.Doc(fd)) => mongoblood.mql.parse_filter_doc(fd) catch { e => return err_doc(2i32, "$e") }
+            _ => .All
+        }
+        let n: u64 = 0u64
+        db.collections.with_value_mut(slot) { mut col =>
+            n = col.count_matching_opstore(filter)
+        }
+        let d = mongoblood.bson.Document.new()
+        d.push("n", .Int64(n.to_i64()))
+        d.push("ok", .Double(1.0))
+        return d
+    }
+
+    if cmd == "createIndexes" {
+        db.ensure_collection(col_name, "_id")
+        let .Some(slot) = db.collections.index_of_str_opt(col_name) else {
+            return err_doc(26i32, "collection not found")
+        }
+        let created: i64 = 0
+        if req.body.get_cloned("indexes") is .Some(.Array(idxs)) {
+            db.collections.with_value_mut(slot) { mut col =>
+                for i in 0..idxs.len() {
+                    if idxs[i] is .Doc(id_doc) {
+                        let name = match id_doc.get_cloned("name") { .Some(.Str(s)) => s, _ => "idx_$i" }
+                        let kind: mongoblood.opstore.IndexKind = match id_doc.get_cloned("kind") {
+                            .Some(.Str(k)) if k == "range" => .Range
+                            _ => .Bitmap
+                        }
+                        if id_doc.get_cloned("key") is .Some(.Doc(kd)) {
+                            if !kd.fields.is_empty() {
+                                let field = kd.fields[0u64].key
+                                if (try col.create_index(name, field, kind)) is .Ok(_) {
+                                    created += 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let d = mongoblood.bson.Document.new()
+        d.push("createdIndexes", .Int64(created))
+        d.push("ok", .Double(1.0))
+        return d
+    }
+
+    if cmd == "delete" {
+        let .Some(slot) = db.collections.index_of_str_opt(col_name) else {
+            let d = mongoblood.bson.Document.new()
+            d.push("n", .Int64(0))
+            d.push("ok", .Double(1.0))
+            return d
+        }
+        let deleted: i64 = 0
+        if req.body.get_cloned("deletes") is .Some(.Array(dels)) {
+            db.collections.with_value_mut(slot) { mut col =>
+                for i in 0..dels.len() {
+                    if dels[i] is .Doc(dd) {
+                        let filter: mongoblood.mql.Filter = match dd.get_cloned("q") {
+                            .Some(.Doc(fd)) => mongoblood.mql.parse_filter_doc(fd) catch { _ => .All }
+                            _ => .All
+                        }
+                        let lim = match dd.get_cloned("limit") {
+                            .Some(v) => { let n = v.as_i64() ?? 0; if n > 0 { n.to_u64() } else { 0u64 } }
+                            .None => 0u64
+                        }
+                        if (try col.find(filter, lim)) is .Ok((docs, _)) {
+                            for j in 0..docs.len() {
+                                if docs[j].get_cloned("_id") is .Some(idv) {
+                                    if col.delete_by_id(idv) { deleted += 1 }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let d = mongoblood.bson.Document.new()
+        d.push("n", .Int64(deleted))
+        d.push("ok", .Double(1.0))
+        return d
+    }
+
+    err_doc(59i32, "command not supported yet: $cmd")
+}
+
+/// Process a single raw MongoDB Wire Protocol request frame with default `ServerConfig`.
+pub fn handle_frame(
+    mut db: mongoblood.mql.Database,
+    frame: [u8],
+    server_req_id: i32,
+) -> Vec<u8> fails { WireError } {
+    let cfg = ServerConfig {}
+    let conn = ConnState { authenticated: true, auth_failures: 0u64 }
+    handle_frame_secure(mut db, frame, server_req_id, cfg, mut conn)?
+}
+
+/// Process a single raw MongoDB Wire Protocol request frame enforcing `ServerConfig` & `ConnState`.
+pub fn handle_frame_secure(
+    mut db: mongoblood.mql.Database,
+    frame: [u8],
+    server_req_id: i32,
+    cfg: ServerConfig,
+    mut conn: ConnState,
+) -> Vec<u8> fails { WireError } {
+    let req = parse_request(frame, cfg.max_message_len)?
+    let resp_to = req.header.request_id
+    let op = req.header.op_code
+    let use_crc = (req.flag_bits & FLAG_CHECKSUM_PRESENT) != 0u32
+    let reply = dispatch_command_secure(mut db, req, cfg, mut conn)
+    if op == OP_QUERY {
+        encode_op_reply(server_req_id, resp_to, reply)
+    } else {
+        encode_op_msg(server_req_id, resp_to, reply, "", [], use_crc)
+    }
+}
+
+/// Bounded per-read socket receive enforcing `timeout_ns` via `with_timeout`.
+priv fn recv_bounded(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    max_bytes: u64,
+    timeout_ns: u64,
+) -> u64 needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.tasks.Timeout } {
+    if timeout_ns == 0u64 {
+        return std.sys.Net.recv_upto(fd, mut rx, max_bytes)?
+    }
+    let chunk = with_timeout(std.time.nanos(timeout_ns)) {
+        let tmp = std.bytes.Bytes.with_capacity(std.num.min(max_bytes, 65_536u64))
+        let _ = std.sys.Net.recv_upto(fd, mut tmp, max_bytes)?
+        tmp
+    }
+    let n = chunk.len()
+    if n > 0u64 {
+        rx.push_bytes(chunk.view_of())
+    }
+    n
+}
+
+/// Handle one connected TCP client socket using a borrowed `Shared<Mutex<Database>>`!
+/// Releases the database mutex during all socket I/O so slow clients cannot stall other clients.
+pub fn handle_connection_shared(
+    shared_db: std.sync.Shared<std.sync.Mutex<mongoblood.mql.Database>>,
+    move fd: std.os.Fd,
+    cfg: ServerConfig,
+) needs { std.sys.Net, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.with_capacity(65_536u64)
+    let next_id: i32 = 1i32
+    let conn = ConnState.for_config(cfg)
+    while true {
+        // Read at least 16-byte header with read timeout
+        while rx.len() < 16u64 {
+            let n = recv_bounded(fd, mut rx, 65_536u64, cfg.read_timeout_ns) catch {
+                std.sys.IoError { .. } => return
+                std.tasks.Timeout {} => return
+            }
+            if n == 0u64 { return }
+        }
+        let hdr = parse_header(rx.view_of(), cfg.max_message_len) catch { _ => return }
+        let mlen = hdr.message_len.to_u64()
+        while rx.len() < mlen {
+            let need = mlen - rx.len()
+            let n = recv_bounded(fd, mut rx, std.num.max(need, 4096u64), cfg.read_timeout_ns) catch {
+                std.sys.IoError { .. } => return
+                std.tasks.Timeout {} => return
+            }
+            if n == 0u64 { return }
+        }
+        let frame_slice = rx.view_of()[0..mlen]
+        let reply_res = std.sync.Shared.with_mutex(shared_db) { mut db =>
+            try handle_frame_secure(mut db, frame_slice, next_id, cfg, mut conn)
+        }
+        let .Ok(reply_bytes) = reply_res else { return }
+        next_id += 1i32
+        rx.consume(mlen)
+        std.sys.Net.send(fd, reply_bytes) catch { _ => return }
+        // Disconnect repeat auth failures to throttle brute-force attempts
+        if conn.auth_failures >= MAX_AUTH_FAILURES { return }
+    }
+}
+
+/// Start a hardened, concurrent MongoDB Wire Protocol (`OP_MSG`) TCP server on `127.0.0.1:<port>`.
+/// Uses a bounded 64-worker pool fed by a bounded MPMC `Channel<std.os.Fd>` so up to 64 clients
+/// are served concurrently without stalling one another or exhausting OS threads/FDs.
+pub fn serve_tcp_secure(
+    move db: mongoblood.mql.Database,
+    port: u16,
+    cfg: ServerConfig = ServerConfig {},
+    max_connections: u64 = 0u64,
+) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { WireError } {
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+        port,
+    }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch {
+        e => fail .Io { msg: "$e" }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let actual_port = std.sys.Net.local_port(listener) catch { _ => port }
+    let auth_mode = if cfg.auth_token is .Some(_) {
+        "ENABLED (constant-time token auth)"
+    } else {
+        "disabled (loopback-only; set MONGOBLOOD_AUTH_TOKEN to require auth)"
+    }
+    let _ = try std.sys.Stdio.write_out(
+        "MongoBlood OP_MSG server listening on 127.0.0.1:$actual_port [max_concurrency=64, auth=$auth_mode]\n"
+    )
+
+    let shared_db = std.sync.Shared.new_mutex(move db)
+    defer std.sync.Shared.release_mutex(move shared_db)
+
+    let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64u64)
+    defer std.sync.Channel.close_drain(move ch) { move fd =>
+        std.sys.Net.close_quiet(move fd)
+    }
+
+    let workers: u64 = if max_connections > 0u64 && max_connections < 64u64 { max_connections } else { 64u64 }
+    let accept_err = ""
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity<std.tasks.Task<(), std.tasks.NoError>>(workers)
+        for _ in 0..workers {
+            let t = fork {
+                let wdb = shared_db.share()
+                defer std.sync.Shared.release_mutex(move wdb)
+                while true {
+                    let client_fd = ch.recv() catch { _ => break }
+                    handle_connection_shared(wdb, move client_fd, cfg)
+                }
+            }
+            tasks.push(move t)
+        }
+
+        let handled: u64 = 0u64
+        while max_connections == 0u64 || handled < max_connections {
+            let client = std.sys.Net.accept(listener) catch {
+                e => { accept_err = "$e"; break }
+            }
+            match ch.send(move client) {
+                .Ok(_) => {}
+                .Err(.Closed { item }) | .Err(.Full { item }) => {
+                    std.sys.Net.close_quiet(move item)
+                    break
+                }
+            }
+            handled += 1u64
+        }
+        std.sync.Channel.close(ch)
+        for t in move tasks {
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+    if !accept_err.is_empty() {
+        fail .Io { msg: move accept_err }
+    }
+}

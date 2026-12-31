@@ -1,0 +1,247 @@
+/// Apache Parquet Lakehouse Bridge for MongoBlood.
+///
+/// - Exports `F3Segment` granules into spec-compliant Apache Parquet files (Snappy/Zstd,
+///   dictionary encoding, TypeDefinedOrder min/max statistics, Iceberg `field_id`s, and
+///   optional `ColumnType.Bson` overflow column) via Blood's first-party `parquet.Writer`.
+/// - Executes zero-copy predicate pushdown + row-group min/max pruning + late-materialized
+///   filtered sums directly over Parquet byte slices (`parquet.filter_sum_slice`).
+/// - Extracts per-file Parquet footer statistics to populate Apache Iceberg v2 manifests.
+namespace mongoblood.lakehouse
+
+@derive(Eq, Show)
+pub enum LakehouseError {
+    ParquetWrite { msg: str }
+    ParquetRead { msg: str }
+    Iceberg { msg: str }
+    Io { msg: str }
+    F3 { msg: str }
+    Conflict { path: str }
+    NotFound { path: str }
+    ObjectStore { msg: str }
+}
+
+/// Convert a `mongoblood.columnar.CmpOp` into `parquet.CmpOp`.
+pub fn to_parquet_op(op: mongoblood.columnar.CmpOp) -> parquet.CmpOp {
+    match op {
+        .Eq => .Eq
+        .Ne => .Ne
+        .Lt => .Lt
+        .Le => .Le
+        .Gt => .Gt
+        .Ge => .Ge
+    }
+}
+
+/// Convert a `mongoblood.columnar.ColSchema` list into Parquet `Field` descriptors
+/// (preserving Iceberg `field_id`s and appending optional `_raw_bson` BSON column).
+pub fn schema_to_parquet_fields(
+    schema: [mongoblood.columnar.ColSchema],
+    include_raw_bson: bool,
+) -> Vec<parquet.Field> {
+    let fields = Vec.with_capacity<parquet.Field>(schema.len() + 1u64)
+    for i in 0..schema.len() {
+        let s = schema[i]
+        let pt: parquet.ColumnType = match s.col_type {
+            .I64 => .Int64
+            .F64 => .Double
+            .Str => .String
+            .Bool => .Boolean
+        }
+        let fid: Option<i32> = if s.field_id > 0i32 { .Some(s.field_id) } else { .None }
+        fields.push(parquet.Field {
+            name: s.name.clone(),
+            column_type: pt,
+            nullable: s.nullable,
+            field_id: fid,
+        })
+    }
+    if include_raw_bson {
+        fields.push(parquet.Field {
+            name: "_raw_bson",
+            column_type: .Bson,
+            nullable: true,
+            field_id: .Some((schema.len() + 1u64).to_i32()),
+        })
+    }
+    fields
+}
+
+/// Export an `F3Segment` into a spec-compliant Apache Parquet binary buffer.
+/// Writes 1 Parquet row group per F3 granule, preserving Firebolt sort order and
+/// emitting per-row-group min/max statistics for downstream DuckDB/Spark/Iceberg pruning!
+pub fn export_f3_to_parquet(
+    seg: mongoblood.columnar.F3Segment,
+    codec: parquet.CompressionCodec = .Zstd,
+    include_raw_bson: bool = false,
+) -> Vec<u8> fails { LakehouseError } {
+    let has_bson = include_raw_bson && !seg.granules.is_empty() && !seg.granules[0u64].raw_bson_offsets.is_empty()
+    let fields = schema_to_parquet_fields(seg.schema.view_of(), has_bson)
+    let opts = parquet.Writer.Options {
+        codec,
+        dictionary: true,
+        statistics: true,
+    }
+    let w = parquet.Writer.new(fields.view_of(), opts) catch {
+        e => fail .ParquetWrite { msg: "$e" }
+    }
+    w.set_created_by(.Some("mongoblood 0.1.0")) catch {
+        e => fail .ParquetWrite { msg: "$e" }
+    }
+    w.push_metadata("mongoblood.sort_key", .Some(seg.sort_key.clone())) catch {
+        e => fail .ParquetWrite { msg: "$e" }
+    }
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(4096u64 + seg.encoded_bytes())
+    for gi in 0..seg.granules.len() {
+        let g = seg.granules[gi]
+        let n = g.row_count
+        let cols: Vec<parquet.Column> = Vec.with_capacity<parquet.Column>(fields.len())
+
+        for ci in 0..seg.schema.len() {
+            let chunk = g.columns[ci]
+            let valid: Option<Vec<bool>> = if chunk.all_valid {
+                .None
+            } else {
+                let vm = Vec.with_capacity<bool>(n)
+                for r in 0..n { vm.push(chunk.is_valid(r)) }
+                .Some(move vm)
+            }
+            let values: parquet.Column.Values = match chunk.data {
+                .I64(enc) => {
+                    let vs = Vec.with_capacity<i64>(n)
+                    for r in 0..n { vs.push(enc.get(r)) }
+                    .Int64(move vs)
+                }
+                .F64(enc) => {
+                    let vs = Vec.with_capacity<f64>(n)
+                    for r in 0..n { vs.push(enc.get(r)) }
+                    .Double(move vs)
+                }
+                .Str(enc) => {
+                    let vs = Vec.with_capacity<str>(n)
+                    for r in 0..n { vs.push(enc.get_str(r)) }
+                    .String(move vs)
+                }
+                .Bool(enc) => {
+                    let vs = Vec.with_capacity<bool>(n)
+                    for r in 0..n { vs.push(enc.get(r)) }
+                    .Boolean(move vs)
+                }
+            }
+            cols.push(parquet.Column { values, valid })
+        }
+
+        if has_bson {
+            let bvals = Vec.with_capacity<Vec<u8>>(n)
+            for r in 0..n {
+                let s = g.raw_bson_offsets[r].to_u64()
+                let e = g.raw_bson_offsets[r + 1u64].to_u64()
+                bvals.push(g.raw_bson_slab.view_of()[s..e].to_vec())
+            }
+            cols.push(parquet.Column { values: .Binary(move bvals), valid: .None })
+        }
+
+        w.write_row_group(cols.view_of(), mut out) catch {
+            e => fail .ParquetWrite { msg: "$e" }
+        }
+    }
+
+    w.finish(mut out) catch {
+        e => fail .ParquetWrite { msg: "$e" }
+    }
+    out
+}
+
+/// Summary of an analytical pushdown filter-sum executed directly on Parquet bytes.
+@derive(Eq, Show)
+pub struct ParquetQueryResult {
+    pub matched_rows: u64
+    pub sums_i64: Vec<i64>
+    pub total_row_groups: u64
+    pub pruned_row_groups: u64
+}
+
+/// Predicate targeting a named Parquet column.
+@derive(Eq, Show)
+pub struct NamedParquetPred {
+    pub col_name: str
+    pub op: mongoblood.columnar.CmpOp
+    pub value: parquet.PredValue
+}
+
+/// Execute a predicate-pushed-down, row-group-pruned filter + sum directly over an
+/// Apache Parquet file byte slice using Blood's zero-copy `parquet.filter_sum_slice`!
+pub fn query_parquet_filter_sum(
+    file: [u8],
+    preds: [NamedParquetPred],
+    sum_col_names: [str],
+) -> ParquetQueryResult fails { LakehouseError } {
+    let meta = parquet.read_metadata_slice(file) catch {
+        e => fail .ParquetRead { msg: "$e" }
+    }
+    let resolved_preds = Vec.with_capacity<parquet.Predicate>(preds.len())
+    for i in 0..preds.len() {
+        let col_idx = parquet.find_column(meta, preds[i].col_name) catch {
+            e => fail .ParquetRead { msg: "$e" }
+        }
+        resolved_preds.push(parquet.Predicate {
+            col_index: col_idx,
+            op: to_parquet_op(preds[i].op),
+            value: preds[i].value.clone(),
+        })
+    }
+    let sum_cols = Vec.with_capacity<u64>(sum_col_names.len())
+    for i in 0..sum_col_names.len() {
+        let col_idx = parquet.find_column(meta, sum_col_names[i]) catch {
+            e => fail .ParquetRead { msg: "$e" }
+        }
+        sum_cols.push(col_idx)
+    }
+
+    let total_rgs = meta.row_groups.len()
+    let pruned_rgs: u64 = 0u64
+    for rg in 0..total_rgs {
+        let can = parquet.row_group_can_match(meta, rg, resolved_preds.clone()) catch {
+            e => fail .ParquetRead { msg: "$e" }
+        }
+        if !can { pruned_rgs += 1u64 }
+    }
+
+    let res = parquet.filter_sum_slice(file, meta, resolved_preds, sum_cols) catch {
+        e => fail .ParquetRead { msg: "$e" }
+    }
+
+    // Convert parquet.I128 sums to i64 via decimal string or low bits
+    let sums_i64 = Vec.with_capacity<i64>(res.sums.len())
+    for i in 0..res.sums.len() {
+        if res.has_val[i] {
+            let b = std.bytes.Bytes.new()
+            res.sums[i].push_decimal(mut b)
+            let s = b.to_str() catch { _ => "0" }
+            let v = std.num.parse_i64(s) catch { _ => 0 }
+            sums_i64.push(v)
+        } else {
+            sums_i64.push(0)
+        }
+    }
+
+    ParquetQueryResult {
+        matched_rows: res.count,
+        sums_i64,
+        total_row_groups: total_rgs,
+        pruned_row_groups: pruned_rgs,
+    }
+}
+
+/// Extract exact min/max statistics of a single column directly from Parquet bytes.
+pub fn parquet_column_stats(file: [u8], col_name: str) -> parquet.ColStatsResult fails { LakehouseError } {
+    let meta = parquet.read_metadata_slice(file) catch {
+        e => fail .ParquetRead { msg: "$e" }
+    }
+    let col_idx = parquet.find_column(meta, col_name) catch {
+        e => fail .ParquetRead { msg: "$e" }
+    }
+    parquet.stats_column_slice(file, meta, col_idx) catch {
+        e => fail .ParquetRead { msg: "$e" }
+    }
+}

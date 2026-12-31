@@ -1,0 +1,1653 @@
+/// Vortex-Inspired Cascading Columnar Encodings + Compute-on-Encoded-Data.
+///
+/// Implements adaptive per-granule compression & direct-on-compressed execution:
+/// 1. `BitPackedI64` (Frame-of-Reference + arbitrary bit-width 0..=64 bit-packing):
+///    - Fused unpack+filter directly in registers (no intermediate decoded array!)
+///    - Direct-on-encoded masked SUM (sums bit-packed deltas + `base * count` once!)
+///    - O(1) constant-column (`bit_width == 0`) evaluation and O(1) out-of-domain pruning.
+/// 2. `RleI64` / `RleStr` / `RleBool` (Run-Length Encoding):
+///    - O(runs) predicate pushdown, SUM, MIN, MAX, COUNT — ideal for Firebolt-F3 sorted runs!
+/// 3. `AlpF64` (Adaptive Lossless Floating-Point, VLDB 2024):
+///    - Decimal `(exp, fac)` scaling into a cascading `BitPackedI64` child + sparse exceptions.
+///    - Compute-on-encoded integer-domain SIMD range filtering and scaled integer SUM!
+/// 4. `DictStr` (Dictionary Encoding with compact `u8`/`u16`/`u32` codes):
+///    - Evaluates predicates (`=`, `!=`, `<`, `>`, `$in`, `$regex`) ONCE on dictionary entries,
+///      then scans codes at 32 lanes/instruction via `simd_filter_u8_eq`!
+///    - Exposes compact codes for ZERO-HASH direct-array `GROUP BY`!
+/// 5. `FsstStr` (Fast Static Symbol Table, VLDB 2020):
+///    - Learns up to 255 frequent 1..8-byte symbols per granule, compresses high-cardinality strings
+///      with escape byte `0xFF`, and supports compressed-domain equality matching without decompressing!
+/// 6. Adaptive Auto-Encoder (`EncodedI64`, `EncodedF64`, `EncodedStr`, `EncodedBool`):
+///    - Samples each column chunk and chooses the tightest + fastest cascading encoding.
+namespace mongoblood.columnar
+
+// ============================================================================
+// 1. FastLanes SIMD-Aligned Frame-of-Reference + Bit-Packing (`BitPackedI64`)
+// ============================================================================
+
+/// SIMD-aligned storage tiers for Frame-of-Reference deltas:
+/// - `Const` (`bw == 0`): 0 bytes/row, O(1) filter & sum
+/// - `U4Split` (`1..=4` bits): 0.5 B/row split-half nibbles -> 32-lane `u8x32` + ARM64 `udot`!
+/// - `U8` (`5..=8` bits): 1 B/row -> direct 32-lane `u8x32` + ARM64 `udot`!
+/// - `U16` (`9..=16` bits): 2 B/row -> direct 16-lane `u16x16` (powers 12b IDs/ts & ALP floats!)
+/// - `U32` (`17..=32` bits): 4 B/row -> direct 8-lane `u32x8`!
+/// - `General` (`33..=64` bits): arbitrary tight bit-packing into `Vec<u64>`.
+pub enum BitPackedStorage {
+    Const
+    U4Split(Vec<u8>)
+    U8(Vec<u8>)
+    U16(Vec<u16>)
+    U32(Vec<u32>)
+    General(Vec<u64>)
+}
+
+pub struct BitPackedI64 {
+    pub base: i64
+    pub bit_width: u8
+    pub count: u64
+    pub storage: BitPackedStorage
+}
+
+/// Minimum bits needed to represent unsigned value `max_delta` (0 when `max_delta == 0`).
+@inline(always)
+pub fn bits_needed(max_delta: u64) -> u8 {
+    if max_delta == 0u64 { return 0u8 }
+    (64u64 - max_delta.leading_zeros()).to_u8()
+}
+
+/// Encode `vals` using FastLanes SIMD-aligned Frame-of-Reference (`v - min_val`).
+@overflow(wrap)
+pub fn BitPackedI64.encode(vals: [i64]) -> BitPackedI64 {
+    let n = vals.len()
+    if n == 0u64 {
+        return BitPackedI64 { base: 0, bit_width: 0u8, count: 0u64, storage: .Const }
+    }
+    let min_v = vals[0u64]
+    let max_v = vals[0u64]
+    for i in 1u64..n {
+        let x = vals[i]
+        if x < min_v { min_v = x }
+        if x > max_v { max_v = x }
+    }
+    let span: u64 = max_v.to_u64() - min_v.to_u64()
+    let bw = bits_needed(span)
+    if bw == 0u8 {
+        return BitPackedI64 { base: min_v, bit_width: 0u8, count: n, storage: .Const }
+    }
+    let min_u = min_v.to_u64()
+    if bw <= 4u8 {
+        // Split-half nibble layout: each 64-row block uses 32 bytes where
+        // byte[j] = (delta[j] & 0xF) | (delta[j + 32] << 4)
+        let words = bitset_words(n)
+        let packed = Vec.filled<u8>(words * 32u64, 0u8)
+        for w in 0..words {
+            let base_row = w * 64u64
+            let byte_base = w * 32u64
+            let rem = n - base_row
+            let lo_end = std.num.min(rem, 32u64)
+            for j in 0..lo_end {
+                packed[byte_base + j] = (vals[base_row + j].to_u64() - min_u).to_u8()
+            }
+            if rem > 32u64 {
+                let hi_end = std.num.min(rem - 32u64, 32u64)
+                for j in 0..hi_end {
+                    packed[byte_base + j] |= ((vals[base_row + 32u64 + j].to_u64() - min_u).to_u8()) << 4u8
+                }
+            }
+        }
+        return BitPackedI64 { base: min_v, bit_width: bw, count: n, storage: .U4Split(move packed) }
+    }
+    if bw <= 8u8 {
+        let out = Vec.with_capacity<u8>(n)
+        for i in 0..n { out.push((vals[i].to_u64() - min_u).to_u8()) }
+        return BitPackedI64 { base: min_v, bit_width: bw, count: n, storage: .U8(move out) }
+    }
+    if bw <= 16u8 {
+        let out = Vec.with_capacity<u16>(n)
+        for i in 0..n { out.push((vals[i].to_u64() - min_u).to_u16()) }
+        return BitPackedI64 { base: min_v, bit_width: bw, count: n, storage: .U16(move out) }
+    }
+    if bw <= 32u8 {
+        let out = Vec.with_capacity<u32>(n)
+        for i in 0..n { out.push((vals[i].to_u64() - min_u).to_u32()) }
+        return BitPackedI64 { base: min_v, bit_width: bw, count: n, storage: .U32(move out) }
+    }
+    let total_bits = n * bw.to_u64()
+    let num_words = (total_bits + 63u64) >> 6u64
+    let packed = Vec.filled<u64>(num_words + 1u64, 0u64)
+    let bwu = bw.to_u64()
+    let bit_pos: u64 = 0u64
+    for i in 0..n {
+        let delta = vals[i].to_u64() - min_u
+        let word_idx = bit_pos >> 6u64
+        let shift = bit_pos & 63u64
+        packed[word_idx] |= delta << shift
+        if shift + bwu > 64u64 {
+            packed[word_idx + 1u64] |= delta >> (64u64 - shift)
+        }
+        bit_pos += bwu
+    }
+    BitPackedI64 { base: min_v, bit_width: bw, count: n, storage: .General(move packed) }
+}
+
+/// O(1) Vortex-style random point access into a FastLanes bit-packed column!
+@inline(always)
+@overflow(wrap)
+pub fn BitPackedI64.get(bp: BitPackedI64, idx: u64) -> i64 {
+    let raw: u64 = match bp.storage {
+        .Const => return bp.base
+        .U4Split(p) => {
+            let w = idx >> 6u64
+            let lane = idx & 63u64
+            let byte_base = w * 32u64
+            if lane < 32u64 { (p[byte_base + lane] & 0x0Fu8).to_u64() }
+            else { (p[byte_base + (lane - 32u64)] >> 4u8).to_u64() }
+        }
+        .U8(p) => p[idx].to_u64()
+        .U16(p) => p[idx].to_u64()
+        .U32(p) => p[idx].to_u64()
+        .General(packed) => {
+            let bwu = bp.bit_width.to_u64()
+            let mask = if bwu == 64u64 { std.u64.MAX } else { (1u64 << bwu) - 1u64 }
+            bp_get_delta(packed.view_of(), bwu, mask, idx)
+        }
+    }
+    (bp.base.to_u64() + raw).to_i64()
+}
+
+/// Extract raw unsigned delta at `idx` from general bit-packed `u64` words.
+@inline(always)
+@overflow(wrap)
+priv fn bp_get_delta(packed: [u64], bwu: u64, mask: u64, idx: u64) -> u64 {
+    let bit_pos = idx * bwu
+    let word_idx = bit_pos >> 6u64
+    let shift = bit_pos & 63u64
+    if shift + bwu <= 64u64 {
+        (packed[word_idx] >> shift) & mask
+    } else {
+        ((packed[word_idx] >> shift) | (packed[word_idx + 1u64] << (64u64 - shift))) & mask
+    }
+}
+
+/// Compute-on-Encoded FastLanes SIMD Filter over `BitPackedI64`!
+/// Translates `val <op> target` to unsigned delta domain `delta <op> (target - base)`
+/// and dispatches straight into 32-lane `u8x32` / 16-lane `u16x16` / 8-lane `u32x8` SIMD!
+@overflow(wrap)
+pub fn BitPackedI64.filter(bp: BitPackedI64, op: CmpOp, target: i64, mut sel: [u64]) {
+    if bp.count == 0u64 { return }
+    if bp.bit_width == 0u8 {
+        if !eval_cmp_i64(bp.base, op, target) {
+            sel_clear_all(mut sel)
+        }
+        return
+    }
+    let bwu = bp.bit_width.to_u64()
+    let max_delta = if bwu == 64u64 { std.u64.MAX } else { (1u64 << bwu) - 1u64 }
+    if target < bp.base {
+        let all_match = match op { .Gt | .Ge | .Ne => true, _ => false }
+        if !all_match { sel_clear_all(mut sel) }
+        return
+    }
+    let rel_target: u64 = target.to_u64() - bp.base.to_u64()
+    if rel_target > max_delta {
+        let all_match = match op { .Lt | .Le | .Ne => true, _ => false }
+        if !all_match { sel_clear_all(mut sel) }
+        return
+    }
+
+    match bp.storage {
+        .Const => {}
+        .U4Split(p) => simd_filter_u4_split(p.view_of(), bp.count, op, rel_target.to_u8(), mut sel)
+        .U8(p) => simd_filter_u8_cmp(p.view_of(), op, rel_target.to_u8(), mut sel)
+        .U16(p) => simd_filter_u16_cmp(p.view_of(), op, rel_target.to_u16(), mut sel)
+        .U32(p) => simd_filter_u32_cmp(p.view_of(), op, rel_target.to_u32(), mut sel)
+        .General(packed_v) => {
+            let words = bitset_words(bp.count)
+            let packed = packed_v.view_of()
+            let tv = std.simd.u64x4.splat(rel_target)
+            for w in 0..words {
+                let sm = sel[w]
+                if sm == 0u64 { continue }
+                let base_row = w * 64u64
+                if bp.count - base_row >= 64u64 && sm == std.u64.MAX {
+                    let mask: u64 = 0u64
+                    let k: u64 = 0u64
+                    while k < 64u64 {
+                        let r = base_row + k
+                        let v = std.simd.u64x4.from_array([
+                            bp_get_delta(packed, bwu, max_delta, r),
+                            bp_get_delta(packed, bwu, max_delta, r + 1u64),
+                            bp_get_delta(packed, bwu, max_delta, r + 2u64),
+                            bp_get_delta(packed, bwu, max_delta, r + 3u64),
+                        ])
+                        let m = match op {
+                            .Eq => (v == tv).bitmask().to_u64()
+                            .Ne => (v != tv).bitmask().to_u64()
+                            .Lt => (v < tv).bitmask().to_u64()
+                            .Le => (v <= tv).bitmask().to_u64()
+                            .Gt => (v > tv).bitmask().to_u64()
+                            .Ge => (v >= tv).bitmask().to_u64()
+                        }
+                        mask |= m << k
+                        k += 4u64
+                    }
+                    sel[w] = mask
+                } else {
+                    let mask: u64 = 0u64
+                    let bits = sm
+                    while bits != 0u64 {
+                        let tz = bits.trailing_zeros()
+                        bits &= bits - 1u64
+                        let r = base_row + tz
+                        if r < bp.count && eval_cmp_u64(bp_get_delta(packed, bwu, max_delta, r), op, rel_target) {
+                            mask |= 1u64 << tz
+                        }
+                    }
+                    sel[w] = mask
+                }
+            }
+        }
+    }
+}
+
+/// Compute-on-Encoded FastLanes SIMD Masked Sum over `BitPackedI64`!
+/// Sums unsigned deltas with ARM64 `udot` / `u16x16` / `u32x8` and adds `base * cnt` ONCE!
+@overflow(wrap)
+pub fn BitPackedI64.sum_masked(bp: BitPackedI64, sel: [u64]) -> (i64, u64) {
+    if bp.count == 0u64 { return (0, 0u64) }
+    let (delta_sum, cnt): (u64, u64) = match bp.storage {
+        .Const => (0u64, simd_count_sel(sel))
+        .U4Split(p) => simd_sum_u4_split_masked(p.view_of(), bp.count, sel)
+        .U8(p) => simd_sum_u8_masked(p.view_of(), sel)
+        .U16(p) => simd_sum_u16_masked(p.view_of(), sel)
+        .U32(p) => simd_sum_u32_masked(p.view_of(), sel)
+        .General(packed_v) => {
+            let bwu = bp.bit_width.to_u64()
+            let mask = if bwu == 64u64 { std.u64.MAX } else { (1u64 << bwu) - 1u64 }
+            let packed = packed_v.view_of()
+            let words = bitset_words(bp.count)
+            let ds: u64 = 0u64
+            let c: u64 = 0u64
+            for w in 0..words {
+                let sm = sel[w]
+                if sm == 0u64 { continue }
+                let base_row = w * 64u64
+                let bits = sm
+                while bits != 0u64 {
+                    let tz = bits.trailing_zeros()
+                    bits &= bits - 1u64
+                    if base_row + tz < bp.count {
+                        ds += bp_get_delta(packed, bwu, mask, base_row + tz)
+                        c += 1u64
+                    }
+                }
+            }
+            (ds, c)
+        }
+    }
+    let total = (delta_sum + bp.base.to_u64() * cnt).to_i64()
+    (total, cnt)
+}
+
+/// Compute-on-Encoded Min/Max directly over `BitPackedI64`!
+@overflow(wrap)
+pub fn BitPackedI64.minmax_masked(bp: BitPackedI64, sel: [u64]) -> (bool, i64, i64) {
+    if bp.count == 0u64 { return (false, 0, 0) }
+    if bp.bit_width == 0u8 {
+        if sel_any(sel) { return (true, bp.base, bp.base) }
+        return (false, 0, 0)
+    }
+    let words = bitset_words(bp.count)
+    let has = false
+    let dmin = std.u64.MAX
+    let dmax = 0u64
+    for w in 0..words {
+        let sm = sel[w]
+        if sm == 0u64 { continue }
+        let base_row = w * 64u64
+        let bits = sm
+        while bits != 0u64 {
+            let tz = bits.trailing_zeros()
+            bits &= bits - 1u64
+            let r = base_row + tz
+            if r < bp.count {
+                let d: u64 = match bp.storage {
+                    .Const => 0u64
+                    .U4Split(p) => {
+                        let byte_base = w * 32u64
+                        if tz < 32u64 { (p[byte_base + tz] & 0x0Fu8).to_u64() }
+                        else { (p[byte_base + (tz - 32u64)] >> 4u8).to_u64() }
+                    }
+                    .U8(p) => p[r].to_u64()
+                    .U16(p) => p[r].to_u64()
+                    .U32(p) => p[r].to_u64()
+                    .General(pv) => {
+                        let bwu = bp.bit_width.to_u64()
+                        let m = if bwu == 64u64 { std.u64.MAX } else { (1u64 << bwu) - 1u64 }
+                        bp_get_delta(pv.view_of(), bwu, m, r)
+                    }
+                }
+                if !has { dmin = d; dmax = d; has = true }
+                else {
+                    if d < dmin { dmin = d }
+                    if d > dmax { dmax = d }
+                }
+            }
+        }
+    }
+    if !has { return (false, 0, 0) }
+    (true, (bp.base.to_u64() + dmin).to_i64(), (bp.base.to_u64() + dmax).to_i64())
+}
+
+pub fn BitPackedI64.byte_size(bp: BitPackedI64) -> u64 {
+    let payload: u64 = match bp.storage {
+        .Const => 0u64
+        .U4Split(p) => p.len()
+        .U8(p) => p.len()
+        .U16(p) => p.len() * 2u64
+        .U32(p) => p.len() * 4u64
+        .General(p) => p.len() * 8u64
+    }
+    17u64 + payload
+}
+
+// ============================================================================
+// 2. ALP (Adaptive Lossless Floating-Point, VLDB 2024) + Cascading BitPack
+// ============================================================================
+
+const ALP_POW10: [f64; 19] = [
+    1.0,
+    10.0,
+    100.0,
+    1000.0,
+    10000.0,
+    100000.0,
+    1000000.0,
+    10000000.0,
+    100000000.0,
+    1000000000.0,
+    10000000000.0,
+    100000000000.0,
+    1000000000000.0,
+    10000000000000.0,
+    100000000000000.0,
+    1000000000000000.0,
+    10000000000000000.0,
+    100000000000000000.0,
+    1000000000000000000.0,
+]
+
+const ALP_INV_POW10: [f64; 19] = [
+    1.0,
+    0.1,
+    0.01,
+    0.001,
+    0.0001,
+    0.00001,
+    0.000001,
+    0.0000001,
+    0.00000001,
+    0.000000001,
+    0.0000000001,
+    0.00000000001,
+    0.000000000001,
+    0.0000000000001,
+    0.00000000000001,
+    0.000000000000001,
+    0.0000000000000001,
+    0.00000000000000001,
+    0.000000000000000001,
+]
+
+pub struct AlpF64 {
+    pub exp: u8
+    pub fac: u8
+    pub ints: BitPackedI64
+    pub exc_pos: Vec<u32>
+    pub exc_val: Vec<f64>
+}
+
+@inline(always)
+priv fn alp_encode_one(v: f64, exp: u8, fac: u8) -> (bool, i64) {
+    if !v.is_finite() { return (false, 0) }
+    let scaled = (v * ALP_POW10[exp.to_u64()]) / ALP_POW10[fac.to_u64()]
+    if !scaled.is_finite() || scaled > 4503599627370495.0 || scaled < -4503599627370495.0 {
+        return (false, 0)
+    }
+    let rounded = scaled.round()
+    let iv = rounded.to_i64()
+    let decoded = (iv.to_f64() * ALP_POW10[fac.to_u64()]) / ALP_POW10[exp.to_u64()]
+    if decoded.to_bits() == v.to_bits() {
+        (true, iv)
+    } else {
+        (false, 0)
+    }
+}
+
+@inline(always)
+priv fn alp_decode_int(iv: i64, exp: u8, fac: u8) -> f64 {
+    (iv.to_f64() * ALP_POW10[fac.to_u64()]) / ALP_POW10[exp.to_u64()]
+}
+
+/// Sample `vals` and choose the best `(exp, fac)` maximizing exact ALP encoding ratio,
+/// then encode into cascading `BitPackedI64` + sparse exception patches.
+pub fn AlpF64.encode(vals: [f64]) -> Option<AlpF64> {
+    let n = vals.len()
+    if n == 0u64 {
+        return .Some(AlpF64 {
+            exp: 0u8,
+            fac: 0u8,
+            ints: BitPackedI64.encode([]),
+            exc_pos: [],
+            exc_val: [],
+        })
+    }
+    // Anti-aliasing sample: first 32 contiguous rows + up to 32 odd-strided rows
+    let sample_idx: Vec<u64> = Vec.with_capacity<u64>(64u64)
+    let head = std.num.min(n, 32u64)
+    for i in 0..head { sample_idx.push(i) }
+    if n > 32u64 {
+        let rem = n - 32u64
+        let raw_step = rem / 32u64
+        let step = if raw_step <= 1u64 { 1u64 } else { raw_step | 1u64 }
+        let p: u64 = 32u64
+        while p < n && sample_idx.len() < 64u64 {
+            sample_idx.push(p)
+            p += step
+        }
+    }
+    let sample_n = sample_idx.len()
+    let best_exp: u8 = 0u8
+    let best_fac: u8 = 0u8
+    let best_hits: u64 = 0u64
+    for exp_i in 0..10u64 {
+        let e = exp_i.to_u8()
+        for fac_i in 0..=exp_i {
+            let f = fac_i.to_u8()
+            let hits: u64 = 0u64
+            for s in 0..sample_n {
+                let (ok, _) = alp_encode_one(vals[sample_idx[s]], e, f)
+                if ok { hits += 1u64 }
+            }
+            if hits > best_hits {
+                best_hits = hits
+                best_exp = e
+                best_fac = f
+            }
+            if best_hits == sample_n { break }
+        }
+        if best_hits == sample_n { break }
+    }
+    // Only pick ALP if >= 80% of sample encodes cleanly without exceptions
+    if best_hits * 5u64 < sample_n * 4u64 {
+        return .None
+    }
+    let ints = Vec.with_capacity<i64>(n)
+    let exc_pos: Vec<u32> = []
+    let exc_val: Vec<f64> = []
+    let first_good: i64 = 0
+    let has_good = false
+    for i in 0..n {
+        let (ok, iv) = alp_encode_one(vals[i], best_exp, best_fac)
+        if ok {
+            if !has_good { first_good = iv; has_good = true }
+            ints.push(iv)
+        } else {
+            ints.push(first_good) // placeholder stays inside FOR range!
+            exc_pos.push(i.to_u32())
+            exc_val.push(vals[i])
+        }
+    }
+    let bp = BitPackedI64.encode(ints.view_of())
+    let alp = AlpF64 { exp: best_exp, fac: best_fac, ints: move bp, exc_pos, exc_val }
+    // Ensure ALP actually saves space over plain 8B/row
+    if alp.byte_size() >= n * 8u64 {
+        return .None
+    }
+    .Some(alp)
+}
+
+pub fn AlpF64.byte_size(a: AlpF64) -> u64 {
+    16u64 + a.ints.byte_size() + a.exc_pos.len() * 12u64
+}
+
+pub fn AlpF64.get(a: AlpF64, idx: u64) -> f64 {
+    // Binary search sparse exceptions
+    let lo: u64 = 0u64
+    let hi: u64 = a.exc_pos.len()
+    let target = idx.to_u32()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let p = a.exc_pos[mid]
+        if p == target { return a.exc_val[mid] }
+        if p < target { lo = mid + 1u64 } else { hi = mid }
+    }
+    alp_decode_int(a.ints.get(idx), a.exp, a.fac)
+}
+
+/// Compute-on-Encoded Filter over `AlpF64`!
+/// Translates `val <op> target` into integer-domain predicate on the cascading `BitPackedI64`,
+/// running pure integer SIMD over 99%+ of rows, then patching only sparse exceptions!
+@overflow(wrap)
+pub fn AlpF64.filter(a: AlpF64, op: CmpOp, target: f64, mut sel: [u64]) {
+    if a.ints.count == 0u64 { return }
+    if target.is_nan() {
+        if !(op is .Ne) { sel_clear_all(mut sel) }
+        return
+    }
+    // Save original selection bits for exception positions before integer-domain filter modifies `sel`
+    let exc_orig: Vec<bool> = Vec.with_capacity<bool>(a.exc_pos.len())
+    for i in 0..a.exc_pos.len() {
+        let r = a.exc_pos[i].to_u64()
+        let bit = (sel[r >> 6u64] >> (r & 63u64)) & 1u64
+        exc_orig.push(bit != 0u64)
+    }
+
+    // Translate float target into integer domain!
+    let scaled = (target * ALP_POW10[a.exp.to_u64()]) / ALP_POW10[a.fac.to_u64()]
+    if !scaled.is_finite() || scaled > 4503599627370495.0 || scaled < -4503599627370495.0 {
+        // Fallback: evaluate exact per-selected row
+        let words = bitset_words(a.ints.count)
+        for w in 0..words {
+            let sm = sel[w]
+            if sm == 0u64 { continue }
+            let base = w * 64u64
+            let keep: u64 = 0u64
+            let bits = sm
+            while bits != 0u64 {
+                let tz = bits.trailing_zeros()
+                bits &= bits - 1u64
+                if base + tz < a.ints.count && eval_cmp_f64(a.get(base + tz), op, target) {
+                    keep |= 1u64 << tz
+                }
+            }
+            sel[w] = keep
+        }
+        return
+    }
+
+    let fl = scaled.floor().to_i64()
+    let ce = scaled.ceil().to_i64()
+    let is_exact = fl == ce && alp_decode_int(fl, a.exp, a.fac) == target
+    match op {
+        .Eq => {
+            if is_exact {
+                a.ints.filter(.Eq, fl, mut sel)
+            } else {
+                sel_clear_all(mut sel)
+            }
+        }
+        .Ne => {
+            if is_exact {
+                a.ints.filter(.Ne, fl, mut sel)
+            }
+            // If not exact, no encoded int equals target — all stay selected!
+        }
+        .Lt => {
+            if is_exact { a.ints.filter(.Lt, fl, mut sel) }
+            else { a.ints.filter(.Le, fl, mut sel) }
+        }
+        .Le => {
+            a.ints.filter(.Le, fl, mut sel)
+        }
+        .Gt => {
+            if is_exact { a.ints.filter(.Gt, ce, mut sel) }
+            else { a.ints.filter(.Ge, ce, mut sel) }
+        }
+        .Ge => {
+            a.ints.filter(.Ge, ce, mut sel)
+        }
+    }
+
+    // Patch sparse exceptions accurately
+    for i in 0..a.exc_pos.len() {
+        if !exc_orig[i] { continue }
+        let r = a.exc_pos[i].to_u64()
+        let wi = r >> 6u64
+        let bit = 1u64 << (r & 63u64)
+        if eval_cmp_f64(a.exc_val[i], op, target) {
+            sel[wi] |= bit
+        } else {
+            sel[wi] &= ~bit
+        }
+    }
+}
+
+/// Compute-on-Encoded Masked Sum over `AlpF64`!
+/// Sums the cascading `BitPackedI64` in pure integer SIMD and multiplies ONCE by the ALP scale factor,
+/// adjusting only for any selected sparse exceptions!
+@overflow(wrap)
+pub fn AlpF64.sum_masked(a: AlpF64, sel: [u64]) -> (f64, u64) {
+    let (int_sum, cnt) = a.ints.sum_masked(sel)
+    if a.exc_pos.is_empty() {
+        return ((int_sum.to_f64() * ALP_POW10[a.fac.to_u64()]) / ALP_POW10[a.exp.to_u64()], cnt)
+    }
+    // Adjust for any selected exception rows (subtract placeholder int, add true float)
+    let placeholder_sum: i64 = 0
+    let exc_sum: f64 = 0.0
+    for i in 0..a.exc_pos.len() {
+        let r = a.exc_pos[i].to_u64()
+        if ((sel[r >> 6u64] >> (r & 63u64)) & 1u64) != 0u64 {
+            placeholder_sum += a.ints.get(r)
+            exc_sum = exc_sum + a.exc_val[i]
+        }
+    }
+    let clean_sum = ((int_sum - placeholder_sum).to_f64() * ALP_POW10[a.fac.to_u64()]) / ALP_POW10[a.exp.to_u64()] + exc_sum
+    (clean_sum, cnt)
+}
+
+// ============================================================================
+// 3. Run-Length Encoding (`RleI64`) — O(runs) Compute-on-Encoded!
+// ============================================================================
+
+pub struct RleI64 {
+    pub values: Vec<i64>
+    pub run_ends: Vec<u32>
+    pub count: u64
+}
+
+pub fn RleI64.encode(vals: [i64]) -> Option<RleI64> {
+    let n = vals.len()
+    if n == 0u64 {
+        return .Some(RleI64 { values: [], run_ends: [], count: 0u64 })
+    }
+    let values: Vec<i64> = []
+    let run_ends: Vec<u32> = []
+    let cur = vals[0u64]
+    for i in 1u64..n {
+        if vals[i] != cur {
+            values.push(cur)
+            run_ends.push(i.to_u32())
+            cur = vals[i]
+        }
+    }
+    values.push(cur)
+    run_ends.push(n.to_u32())
+    // Use RLE when runs <= n / 3 (3x+ compression & huge compute-on-encoded win!)
+    if values.len() * 3u64 > n && n >= 16u64 {
+        return .None
+    }
+    .Some(RleI64 { values, run_ends, count: n })
+}
+
+pub fn RleI64.get(rle: RleI64, idx: u64) -> i64 {
+    let target = idx.to_u32()
+    let lo: u64 = 0u64
+    let hi: u64 = rle.run_ends.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if rle.run_ends[mid] <= target { lo = mid + 1u64 } else { hi = mid }
+    }
+    rle.values[lo]
+}
+
+/// Clear all selection bits in `[start, end)` in O((end - start) / 64) word operations.
+@overflow(wrap)
+priv fn clear_bit_range(mut sel: [u64], start: u64, end: u64) {
+    if start >= end { return }
+    let w_start = start >> 6u64
+    let w_end = (end - 1u64) >> 6u64
+    if w_start == w_end {
+        let len = end - start
+        let m = if len == 64u64 { std.u64.MAX } else { ((1u64 << len) - 1u64) << (start & 63u64) }
+        sel[w_start] &= ~m
+        return
+    }
+    let first_bits = start & 63u64
+    if first_bits != 0u64 {
+        sel[w_start] &= (1u64 << first_bits) - 1u64
+    } else {
+        sel[w_start] = 0u64
+    }
+    for w in (w_start + 1u64)..w_end {
+        sel[w] = 0u64
+    }
+    let last_end = end & 63u64
+    if last_end == 0u64 {
+        sel[w_end] = 0u64
+    } else {
+        sel[w_end] &= ~((1u64 << last_end) - 1u64)
+    }
+}
+
+/// Count set bits in `sel` within `[start, end)`.
+@overflow(wrap)
+priv fn count_bit_range(sel: [u64], start: u64, end: u64) -> u64 {
+    if start >= end { return 0u64 }
+    let w_start = start >> 6u64
+    let w_end = (end - 1u64) >> 6u64
+    if w_start == w_end {
+        let len = end - start
+        let m = if len == 64u64 { std.u64.MAX } else { ((1u64 << len) - 1u64) << (start & 63u64) }
+        return (sel[w_start] & m).popcount()
+    }
+    let total: u64 = 0u64
+    let first_bits = start & 63u64
+    if first_bits != 0u64 {
+        total += (sel[w_start] & ~((1u64 << first_bits) - 1u64)).popcount()
+    } else {
+        total += sel[w_start].popcount()
+    }
+    for w in (w_start + 1u64)..w_end {
+        total += sel[w].popcount()
+    }
+    let last_end = end & 63u64
+    if last_end == 0u64 {
+        total += sel[w_end].popcount()
+    } else {
+        total += (sel[w_end] & ((1u64 << last_end) - 1u64)).popcount()
+    }
+    total
+}
+
+/// Compute-on-Encoded O(runs) Filter over `RleI64`!
+pub fn RleI64.filter(rle: RleI64, op: CmpOp, target: i64, mut sel: [u64]) {
+    let start: u64 = 0u64
+    for i in 0..rle.values.len() {
+        let end = rle.run_ends[i].to_u64()
+        if !eval_cmp_i64(rle.values[i], op, target) {
+            clear_bit_range(mut sel, start, end)
+        }
+        start = end
+    }
+}
+
+/// Compute-on-Encoded O(runs) Masked Sum over `RleI64`!
+@overflow(wrap)
+pub fn RleI64.sum_masked(rle: RleI64, sel: [u64]) -> (i64, u64) {
+    let sum: u64 = 0u64
+    let cnt: u64 = 0u64
+    let start: u64 = 0u64
+    for i in 0..rle.values.len() {
+        let end = rle.run_ends[i].to_u64()
+        let c = count_bit_range(sel, start, end)
+        if c > 0u64 {
+            sum += rle.values[i].to_u64() * c
+            cnt += c
+        }
+        start = end
+    }
+    (sum.to_i64(), cnt)
+}
+
+pub fn RleI64.minmax_masked(rle: RleI64, sel: [u64]) -> (bool, i64, i64) {
+    let has = false
+    let rmin = std.i64.MAX
+    let rmax = std.i64.MIN
+    let start: u64 = 0u64
+    for i in 0..rle.values.len() {
+        let end = rle.run_ends[i].to_u64()
+        if count_bit_range(sel, start, end) > 0u64 {
+            let v = rle.values[i]
+            if !has { rmin = v; rmax = v; has = true }
+            else {
+                if v < rmin { rmin = v }
+                if v > rmax { rmax = v }
+            }
+        }
+        start = end
+    }
+    if !has { (false, 0, 0) } else { (true, rmin, rmax) }
+}
+
+pub fn RleI64.byte_size(rle: RleI64) -> u64 {
+    16u64 + rle.values.len() * 12u64
+}
+
+// ============================================================================
+// 4. Dictionary String Encoding (`DictStr`) + 32-Lane SIMD Compute-on-Encoded!
+// ============================================================================
+
+/// Compact storage for dictionary codes (`U8` unlocks 32-lane `u8x32` SIMD!).
+pub enum DictCodes {
+    U8(Vec<u8>)
+    U16(Vec<u16>)
+    U32(Vec<u32>)
+}
+
+pub struct DictStr {
+    /// Contiguous UTF-8 bytes of all unique dictionary entries.
+    pub dict_data: Vec<u8>
+    /// Byte offsets into `dict_data` (length = `num_entries + 1`).
+    pub dict_offsets: Vec<u32>
+    pub codes: DictCodes
+    pub count: u64
+}
+
+pub fn DictStr.num_entries(d: DictStr) -> u64 {
+    if d.dict_offsets.len() == 0u64 { 0u64 } else { d.dict_offsets.len() - 1u64 }
+}
+
+/// Zero-copy slice of dictionary entry `code`.
+@inline(always)
+pub fn DictStr.entry_bytes(d: DictStr, code: u64) -> [u8] from { d } {
+    let s = d.dict_offsets[code].to_u64()
+    let e = d.dict_offsets[code + 1u64].to_u64()
+    d.dict_data.view_of()[s..e]
+}
+
+@inline(always)
+pub fn DictStr.code_at(d: DictStr, row: u64) -> u32 {
+    match d.codes {
+        .U8(cs) => cs[row].to_u32()
+        .U16(cs) => cs[row].to_u32()
+        .U32(cs) => cs[row]
+    }
+}
+
+/// Zero-copy point lookup of string at `row`.
+@inline(always)
+pub fn DictStr.get_bytes(d: DictStr, row: u64) -> [u8] from { d } {
+    let c = d.code_at(row).to_u64()
+    d.entry_bytes(c)
+}
+
+/// Try encoding a string column with Dictionary Encoding (succeeds when cardinality <= 50% of rows
+/// or cardinality <= 256).
+pub fn DictStr.encode(vals: [str]) -> Option<DictStr> {
+    let n = vals.len()
+    if n == 0u64 {
+        return .Some(DictStr {
+            dict_data: [],
+            dict_offsets: [0u32],
+            codes: .U8([]),
+            count: 0u64,
+        })
+    }
+    let max_dict = std.num.max(256u64, n / 2u64)
+    let seen: std.SecureMap<str, u32> = std.SecureMap.with_key_and_capacity<str, u32>(
+        mongoblood.opstore.fresh_sip_key(),
+        std.num.min(max_dict, 4096u64),
+    )
+    let dict_data: Vec<u8> = Vec.with_capacity<u8>(1024u64)
+    let dict_offsets: Vec<u32> = Vec.with_capacity<u32>(256u64)
+    dict_offsets.push(0u32)
+    let raw_codes = Vec.with_capacity<u32>(n)
+
+    for i in 0..n {
+        let s = vals[i]
+        match seen.index_of_str_opt(s) {
+            .Some(slot) => {
+                raw_codes.push(seen.values_view()[slot])
+            }
+            .None => {
+                let code = (dict_offsets.len() - 1u64).to_u32()
+                if code.to_u64() >= max_dict && n > 16u64 {
+                    return .None
+                }
+                let sb: [u8] = s
+                for b in sb { dict_data.push(b) }
+                dict_offsets.push(dict_data.len().to_u32())
+                seen.insert(s.clone(), code)
+                raw_codes.push(code)
+            }
+        }
+    }
+
+    let num_entries = dict_offsets.len() - 1u64
+    let codes: DictCodes = if num_entries <= 256u64 {
+        let u8c = Vec.with_capacity<u8>(n)
+        for c in raw_codes { u8c.push(c.to_u8()) }
+        .U8(u8c)
+    } else if num_entries <= 65536u64 {
+        let u16c = Vec.with_capacity<u16>(n)
+        for c in raw_codes { u16c.push(c.to_u16()) }
+        .U16(u16c)
+    } else {
+        .U32(raw_codes)
+    }
+    .Some(DictStr { dict_data, dict_offsets, codes, count: n })
+}
+
+/// Compute-on-Encoded String Equality/Inequality over `DictStr`!
+/// Resolves target in dictionary ONCE -> executes 32-lane `u8x32` SIMD scan over codes!
+/// If target is absent from dictionary, resolves in **O(dict_size) with ZERO row scans!**
+pub fn DictStr.filter_eq(d: DictStr, target: [u8], negate: bool, mut sel: [u64]) {
+    let entries = d.num_entries()
+    let found: Option<u64> = .None
+    for c in 0..entries {
+        if std.bytes.eq(d.entry_bytes(c), target) {
+            found = .Some(c)
+            break
+        }
+    }
+    match found {
+        .None => {
+            // Target doesn't exist in dictionary at all: instant O(1) granule resolution!
+            if !negate { sel_clear_all(mut sel) }
+        }
+        .Some(code) => {
+            match d.codes {
+                .U8(cs) => simd_filter_u8_eq(cs.view_of(), code.to_u8(), negate, mut sel)
+                .U16(cs) => simd_filter_u16_eq(cs.view_of(), code.to_u16(), negate, mut sel)
+                .U32(cs) => simd_filter_u32_eq(cs.view_of(), code.to_u32(), negate, mut sel)
+            }
+        }
+    }
+}
+
+/// Compute-on-Encoded General Predicate (`<`, `<=`, `>`, `>=`, `$in`, `$regex`) over `DictStr`!
+/// Evaluates `entry_pred` ONCE per unique dictionary entry, then scans compact codes!
+pub fn DictStr.filter_pred(d: DictStr, entry_pred: [u8] -> bool, mut sel: [u64]) {
+    let entries = d.num_entries()
+    let matched_codes: Vec<u32> = []
+    let match_flags = Vec.filled<u8>(entries, 0u8)
+    for c in 0..entries {
+        if entry_pred(d.entry_bytes(c)) {
+            match_flags[c] = 1u8
+            matched_codes.push(c.to_u32())
+        }
+    }
+    if matched_codes.is_empty() {
+        sel_clear_all(mut sel)
+        return
+    }
+    if matched_codes.len() == entries {
+        return // Every dictionary entry matched!
+    }
+    // Single-hit SIMD fast path!
+    if matched_codes.len() == 1u64 {
+        let code = matched_codes[0u64]
+        match d.codes {
+            .U8(cs) => simd_filter_u8_eq(cs.view_of(), code.to_u8(), false, mut sel)
+            .U16(cs) => simd_filter_u16_eq(cs.view_of(), code.to_u16(), false, mut sel)
+            .U32(cs) => simd_filter_u32_eq(cs.view_of(), code, false, mut sel)
+        }
+        return
+    }
+    // Two-hit SIMD fast path for `U8`!
+    if matched_codes.len() == 2u64 {
+        if d.codes is .U8(cs) {
+            simd_filter_u8_eq2(cs.view_of(), matched_codes[0u64].to_u8(), matched_codes[1u64].to_u8(), mut sel)
+            return
+        }
+    }
+    // General LUT fast path!
+    match d.codes {
+        .U8(cs) => {
+            let lut: [u8; 256] = [0u8; 256]
+            for i in 0..matched_codes.len() { lut[matched_codes[i].to_u64()] = 1u8 }
+            simd_filter_u8_lut(cs.view_of(), lut, mut sel)
+        }
+        .U16(cs) => {
+            let words = bitset_words(d.count)
+            for w in 0..words {
+                let sm = sel[w]
+                if sm == 0u64 { continue }
+                let base = w * 64u64
+                let keep: u64 = 0u64
+                let bits = sm
+                while bits != 0u64 {
+                    let tz = bits.trailing_zeros()
+                    bits &= bits - 1u64
+                    if base + tz < d.count && match_flags[cs[base + tz].to_u64()] != 0u8 {
+                        keep |= 1u64 << tz
+                    }
+                }
+                sel[w] = keep
+            }
+        }
+        .U32(cs) => {
+            let words = bitset_words(d.count)
+            for w in 0..words {
+                let sm = sel[w]
+                if sm == 0u64 { continue }
+                let base = w * 64u64
+                let keep: u64 = 0u64
+                let bits = sm
+                while bits != 0u64 {
+                    let tz = bits.trailing_zeros()
+                    bits &= bits - 1u64
+                    if base + tz < d.count && match_flags[cs[base + tz].to_u64()] != 0u8 {
+                        keep |= 1u64 << tz
+                    }
+                }
+                sel[w] = keep
+            }
+        }
+    }
+}
+
+pub fn DictStr.byte_size(d: DictStr) -> u64 {
+    let code_bytes = match d.codes {
+        .U8(cs) => cs.len()
+        .U16(cs) => cs.len() * 2u64
+        .U32(cs) => cs.len() * 4u64
+    }
+    24u64 + d.dict_data.len() + d.dict_offsets.len() * 4u64 + code_bytes
+}
+
+// ============================================================================
+// 5. FSST (Fast Static Symbol Table, VLDB 2020) for High-Cardinality Strings!
+// ============================================================================
+
+const FSST_ESCAPE: u8 = 0xFFu8
+const FSST_MAX_SYMS: u64 = 255u64
+
+pub struct FsstTable {
+    /// Concatenated symbol bytes (each symbol is 2..=8 bytes).
+    pub sym_data: Vec<u8>
+    /// Start offset of each symbol in `sym_data` (len = num_syms + 1).
+    pub sym_offsets: Vec<u16>
+    /// First-byte index: maps lead byte `0..256` -> `(start_sym_idx, count)` in `sym_order`.
+    pub first_start: Vec<u16>
+    pub first_count: Vec<u16>
+    /// Symbol IDs grouped by first byte, ordered longest-first for greedy longest-match!
+    pub by_first: Vec<u8>
+}
+
+pub struct FsstStr {
+    pub table: FsstTable
+    pub comp_data: Vec<u8>
+    pub comp_offsets: Vec<u32>
+    pub count: u64
+}
+
+/// Train an FSST symbol table on a sample of string data by extracting high-gain
+/// 2-, 3-, 4-, and 8-byte substrings (URLs, JSON keys, prefixes, UUID segments, log lines).
+priv fn train_fsst_table(vals: [str]) -> FsstTable {
+    // Count frequent 2-, 3-, 4-, and 6-byte substrings over a bounded sample (~32 KiB)
+    let counts: std.SecureMap<Vec<u8>, u64> = std.SecureMap.with_key_and_capacity<Vec<u8>, u64>(
+        mongoblood.opstore.fresh_sip_key(),
+        1024u64,
+    )
+    let sampled_bytes: u64 = 0u64
+    let sample_cap: u64 = 32_768u64
+    let step = if vals.len() > 256u64 { vals.len() / 256u64 } else { 1u64 }
+    let idx: u64 = 0u64
+    while idx < vals.len() && sampled_bytes < sample_cap {
+        let b: [u8] = vals[idx]
+        let blen = b.len()
+        sampled_bytes += blen
+        // Sample 4-byte, 3-byte, and 2-byte windows
+        let pos: u64 = 0u64
+        while pos + 2u64 <= blen {
+            // 4-byte candidate
+            if pos + 4u64 <= blen {
+                let sl4 = b[pos..pos + 4u64]
+                match counts.index_of_slice_opt(sl4) {
+                    .Some(slot) => counts.with_value_mut(slot) { mut c => c += 1u64 }
+                    .None => if counts.len() < 4096u64 { counts.insert(sl4.to_vec(), 1u64) }
+                }
+            }
+            // 2-byte candidate
+            let sl2 = b[pos..pos + 2u64]
+            match counts.index_of_slice_opt(sl2) {
+                .Some(slot) => counts.with_value_mut(slot) { mut c => c += 1u64 }
+                .None => if counts.len() < 4096u64 { counts.insert(sl2.to_vec(), 1u64) }
+            }
+            pos += 2u64
+        }
+        idx += step
+    }
+
+    // Rank candidates by byte savings gain: `(len - 1) * freq`
+    let cands: Vec<(u64, Vec<u8>)> = Vec.with_capacity<(u64, Vec<u8>)>(counts.len())
+    let ks = counts.keys_view()
+    let vs = counts.values_view()
+    for i in 0..ks.len() {
+        let freq = vs[i]
+        let slen = ks[i].len()
+        if freq >= 3u64 && slen >= 2u64 && slen <= 8u64 {
+            let gain = (slen - 1u64) * freq
+            cands.push((gain, ks[i].clone()))
+        }
+    }
+    cands.sort_by { a, b => b.0.cmp(a.0) }
+
+    let num_syms = std.num.min(cands.len(), FSST_MAX_SYMS)
+    let sym_data: Vec<u8> = Vec.with_capacity<u8>(num_syms * 4u64)
+    let sym_offsets: Vec<u16> = Vec.with_capacity<u16>(num_syms + 1u64)
+    sym_offsets.push(0u16)
+
+    // Group selected symbol IDs by first byte, longest first
+    let buckets: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(256u64)
+    for _ in 0..256u64 { buckets.push([]) }
+
+    for sid in 0..num_syms {
+        let sb = cands[sid].1.view_of()
+        for b in sb { sym_data.push(b) }
+        sym_offsets.push(sym_data.len().to_u16())
+        buckets[sb[0u64].to_u64()].push(sid.to_u8())
+    }
+
+    // Sort each bucket longest-symbol-first for greedy longest-match encoding
+    let first_start = Vec.filled<u16>(256u64, 0u16)
+    let first_count = Vec.filled<u16>(256u64, 0u16)
+    let by_first: Vec<u8> = Vec.with_capacity<u8>(num_syms)
+    for fb in 0..256u64 {
+        first_start[fb] = by_first.len().to_u16()
+        let bkt = buckets[fb].view_of()
+        // Emit 4..8 byte symbols first, then 2..3 byte symbols
+        for k in 0..bkt.len() {
+            let sid = bkt[k].to_u64()
+            let slen = sym_offsets[sid + 1u64] - sym_offsets[sid]
+            if slen >= 4u16 { by_first.push(bkt[k]) }
+        }
+        for k in 0..bkt.len() {
+            let sid = bkt[k].to_u64()
+            let slen = sym_offsets[sid + 1u64] - sym_offsets[sid]
+            if slen < 4u16 { by_first.push(bkt[k]) }
+        }
+        first_count[fb] = (by_first.len() - first_start[fb].to_u64()).to_u16()
+    }
+
+    FsstTable { sym_data, sym_offsets, first_start, first_count, by_first }
+}
+
+/// Compress a single string using the FSST symbol table (deterministic greedy longest-match,
+/// so identical plaintext strings ALWAYS compress to identical byte sequences!).
+pub fn FsstTable.compress_into(t: FsstTable, src: [u8], mut out: std.bytes.Bytes) {
+    let n = src.len()
+    let pos: u64 = 0u64
+    let sd = t.sym_data.view_of()
+    while pos < n {
+        let b0 = src[pos].to_u64()
+        let cnt = t.first_count[b0].to_u64()
+        let matched = false
+        if cnt > 0u64 {
+            let st = t.first_start[b0].to_u64()
+            let rem = n - pos
+            for k in 0..cnt {
+                let sid = t.by_first[st + k]
+                let s0 = t.sym_offsets[sid.to_u64()].to_u64()
+                let s1 = t.sym_offsets[sid.to_u64() + 1u64].to_u64()
+                let slen = s1 - s0
+                if slen <= rem && std.bytes.eq(src[pos..pos + slen], sd[s0..s1]) {
+                    out.push_byte(sid)
+                    pos += slen
+                    matched = true
+                    break
+                }
+            }
+        }
+        if !matched {
+            out.push_byte(FSST_ESCAPE)
+            out.push_byte(src[pos])
+            pos += 1u64
+        }
+    }
+}
+
+/// Decompress one FSST-encoded byte slice into `out`.
+pub fn FsstTable.decompress_into(t: FsstTable, comp: [u8], mut out: std.bytes.Bytes) {
+    let n = comp.len()
+    let i: u64 = 0u64
+    let sd = t.sym_data.view_of()
+    while i < n {
+        let code = comp[i]
+        if code == FSST_ESCAPE {
+            if i + 1u64 < n {
+                out.push_byte(comp[i + 1u64])
+            }
+            i += 2u64
+        } else {
+            let s0 = t.sym_offsets[code.to_u64()].to_u64()
+            let s1 = t.sym_offsets[code.to_u64() + 1u64].to_u64()
+            out.push_bytes(sd[s0..s1])
+            i += 1u64
+        }
+    }
+}
+
+/// Encode a string column with FSST; returns `.None` if compression does not reduce size.
+pub fn FsstStr.encode(vals: [str]) -> Option<FsstStr> {
+    let n = vals.len()
+    if n == 0u64 { return .None }
+    let raw_total: u64 = 0u64
+    for i in 0..n { raw_total += vals[i].len() }
+    if raw_total < 256u64 { return .None }
+
+    let table = train_fsst_table(vals)
+    if table.sym_offsets.len() <= 1u64 { return .None }
+
+    let out = std.bytes.Bytes.with_capacity(raw_total)
+    let offsets = Vec.with_capacity<u32>(n + 1u64)
+    offsets.push(0u32)
+    for i in 0..n {
+        table.compress_into(vals[i], mut out)
+        offsets.push(out.len().to_u32())
+    }
+    let comp_len = out.len()
+    // Keep FSST if it achieves meaningful compression (saves >= 10% after symbol table)
+    if comp_len + table.sym_data.len() + 64u64 >= raw_total {
+        return .None
+    }
+    .Some(FsstStr {
+        table,
+        comp_data: std.bytes.Bytes.into_vec(move out),
+        comp_offsets: offsets,
+        count: n,
+    })
+}
+
+pub fn FsstStr.get_decompressed(f: FsstStr, row: u64, mut scratch: std.bytes.Bytes) {
+    scratch.clear()
+    let s = f.comp_offsets[row].to_u64()
+    let e = f.comp_offsets[row + 1u64].to_u64()
+    f.table.decompress_into(f.comp_data.view_of()[s..e], mut scratch)
+}
+
+/// Compute-on-Encoded Equality Filter over `FsstStr`!
+/// Compresses `target` ONCE using `f.table` -> scans compressed slices directly with
+/// O(1) compressed-length pre-reject and ZERO row decompression!!
+@overflow(wrap)
+pub fn FsstStr.filter_eq(f: FsstStr, target: [u8], negate: bool, mut sel: [u64]) {
+    let ct = std.bytes.Bytes.with_capacity(target.len() + 8u64)
+    f.table.compress_into(target, mut ct)
+    let ct_slice = ct.view_of()
+    let ct_len = ct_slice.len()
+    let cd = f.comp_data.view_of()
+    let offs = f.comp_offsets.view_of()
+    let words = bitset_words(f.count)
+    for w in 0..words {
+        let sm = sel[w]
+        if sm == 0u64 { continue }
+        let base = w * 64u64
+        let keep: u64 = 0u64
+        let bits = sm
+        while bits != 0u64 {
+            let tz = bits.trailing_zeros()
+            bits &= bits - 1u64
+            let r = base + tz
+            if r < f.count {
+                let s = offs[r].to_u64()
+                let e = offs[r + 1u64].to_u64()
+                let eq = (e - s == ct_len) && std.bytes.eq(cd[s..e], ct_slice)
+                if if negate { !eq } else { eq } {
+                    keep |= 1u64 << tz
+                }
+            }
+        }
+        sel[w] = keep
+    }
+}
+
+pub fn FsstStr.byte_size(f: FsstStr) -> u64 {
+    64u64 + f.table.sym_data.len() + f.comp_data.len() + f.comp_offsets.len() * 4u64
+}
+
+// ============================================================================
+// 6. Plain Contiguous String & Adaptive Vortex Column Envelopes
+// ============================================================================
+
+pub struct PlainStr {
+    pub data: Vec<u8>
+    pub offsets: Vec<u32>
+    pub count: u64
+}
+
+pub fn PlainStr.encode(vals: [str]) -> PlainStr {
+    let n = vals.len()
+    let total: u64 = 0u64
+    for i in 0..n { total += vals[i].len() }
+    let data = Vec.with_capacity<u8>(total)
+    let offsets = Vec.with_capacity<u32>(n + 1u64)
+    offsets.push(0u32)
+    for i in 0..n {
+        let b: [u8] = vals[i]
+        for x in b { data.push(x) }
+        offsets.push(data.len().to_u32())
+    }
+    PlainStr { data, offsets, count: n }
+}
+
+@inline(always)
+pub fn PlainStr.get_bytes(p: PlainStr, row: u64) -> [u8] from { p } {
+    let s = p.offsets[row].to_u64()
+    let e = p.offsets[row + 1u64].to_u64()
+    p.data.view_of()[s..e]
+}
+
+@overflow(wrap)
+pub fn PlainStr.filter_eq(p: PlainStr, target: [u8], negate: bool, mut sel: [u64]) {
+    let tlen = target.len()
+    let pd = p.data.view_of()
+    let offs = p.offsets.view_of()
+    let words = bitset_words(p.count)
+    for w in 0..words {
+        let sm = sel[w]
+        if sm == 0u64 { continue }
+        let base = w * 64u64
+        let keep: u64 = 0u64
+        let bits = sm
+        while bits != 0u64 {
+            let tz = bits.trailing_zeros()
+            bits &= bits - 1u64
+            let r = base + tz
+            if r < p.count {
+                let s = offs[r].to_u64()
+                let e = offs[r + 1u64].to_u64()
+                let eq = (e - s == tlen) && std.bytes.eq(pd[s..e], target)
+                if if negate { !eq } else { eq } { keep |= 1u64 << tz }
+            }
+        }
+        sel[w] = keep
+    }
+}
+
+pub fn PlainStr.byte_size(p: PlainStr) -> u64 {
+    16u64 + p.data.len() + p.offsets.len() * 4u64
+}
+
+/// Adaptive cascading integer column (auto-selects RLE -> BitPacked FOR -> Plain).
+pub enum EncodedI64 {
+    Rle(RleI64)
+    BitPacked(BitPackedI64)
+    Plain(Vec<i64>)
+}
+
+pub fn EncodedI64.auto_encode(vals: [i64]) -> EncodedI64 {
+    if RleI64.encode(vals) is .Some(rle) {
+        let bp = BitPackedI64.encode(vals)
+        if rle.byte_size() <= bp.byte_size() {
+            return .Rle(rle)
+        }
+        if bp.bit_width < 64u8 {
+            return .BitPacked(bp)
+        }
+        return .Plain(vals.to_vec())
+    }
+    let bp = BitPackedI64.encode(vals)
+    if bp.bit_width < 64u8 {
+        .BitPacked(bp)
+    } else {
+        .Plain(vals.to_vec())
+    }
+}
+
+pub fn EncodedI64.encoding_name(e: EncodedI64) -> str {
+    match e {
+        .Rle(_) => "RLE"
+        .BitPacked(bp) => if bp.bit_width == 0u8 { "Const" } else { "FOR+BitPack(${bp.bit_width}b)" }
+        .Plain(_) => "Plain(i64)"
+    }
+}
+
+pub fn EncodedI64.len(e: EncodedI64) -> u64 {
+    match e {
+        .Rle(r) => r.count
+        .BitPacked(b) => b.count
+        .Plain(v) => v.len()
+    }
+}
+
+pub fn EncodedI64.get(e: EncodedI64, row: u64) -> i64 {
+    match e {
+        .Rle(r) => r.get(row)
+        .BitPacked(b) => b.get(row)
+        .Plain(v) => v[row]
+    }
+}
+
+pub fn EncodedI64.filter(e: EncodedI64, op: CmpOp, target: i64, mut sel: [u64]) {
+    match e {
+        .Rle(r) => r.filter(op, target, mut sel)
+        .BitPacked(b) => b.filter(op, target, mut sel)
+        .Plain(v) => simd_filter_i64(v.view_of(), op, target, mut sel)
+    }
+}
+
+pub fn EncodedI64.sum_masked(e: EncodedI64, sel: [u64]) -> (i64, u64) {
+    match e {
+        .Rle(r) => r.sum_masked(sel)
+        .BitPacked(b) => b.sum_masked(sel)
+        .Plain(v) => simd_sum_i64_masked(v.view_of(), sel)
+    }
+}
+
+pub fn EncodedI64.minmax_masked(e: EncodedI64, sel: [u64]) -> (bool, i64, i64) {
+    match e {
+        .Rle(r) => r.minmax_masked(sel)
+        .BitPacked(b) => b.minmax_masked(sel)
+        .Plain(v) => simd_minmax_i64_masked(v.view_of(), sel)
+    }
+}
+
+pub fn EncodedI64.byte_size(e: EncodedI64) -> u64 {
+    match e {
+        .Rle(r) => r.byte_size()
+        .BitPacked(b) => b.byte_size()
+        .Plain(v) => v.len() * 8u64
+    }
+}
+
+/// Adaptive cascading float column (auto-selects ALP+BitPack -> Plain SIMD f64).
+pub enum EncodedF64 {
+    Alp(AlpF64)
+    Plain(Vec<f64>)
+}
+
+pub fn EncodedF64.auto_encode(vals: [f64]) -> EncodedF64 {
+    match AlpF64.encode(vals) {
+        .Some(alp) => .Alp(alp)
+        .None => .Plain(vals.to_vec())
+    }
+}
+
+pub fn EncodedF64.encoding_name(e: EncodedF64) -> str {
+    match e {
+        .Alp(a) => "ALP(e=${a.exp},f=${a.fac},bw=${a.ints.bit_width}b,exc=${a.exc_pos.len()})"
+        .Plain(_) => "Plain(f64)"
+    }
+}
+
+pub fn EncodedF64.len(e: EncodedF64) -> u64 {
+    match e {
+        .Alp(a) => a.ints.count
+        .Plain(v) => v.len()
+    }
+}
+
+pub fn EncodedF64.get(e: EncodedF64, row: u64) -> f64 {
+    match e {
+        .Alp(a) => a.get(row)
+        .Plain(v) => v[row]
+    }
+}
+
+pub fn EncodedF64.filter(e: EncodedF64, op: CmpOp, target: f64, mut sel: [u64]) {
+    match e {
+        .Alp(a) => a.filter(op, target, mut sel)
+        .Plain(v) => simd_filter_f64(v.view_of(), op, target, mut sel)
+    }
+}
+
+pub fn EncodedF64.sum_masked(e: EncodedF64, sel: [u64]) -> (f64, u64) {
+    match e {
+        .Alp(a) => a.sum_masked(sel)
+        .Plain(v) => simd_sum_f64_masked(v.view_of(), sel)
+    }
+}
+
+pub fn EncodedF64.minmax_masked(e: EncodedF64, sel: [u64]) -> (bool, f64, f64) {
+    match e {
+        .Plain(v) => simd_minmax_f64_masked(v.view_of(), sel)
+        .Alp(a) => {
+            if a.exc_pos.is_empty() {
+                let (has, lo, hi) = a.ints.minmax_masked(sel)
+                if !has { return (false, 0.0, 0.0) }
+                return (true, alp_decode_int(lo, a.exp, a.fac), alp_decode_int(hi, a.exp, a.fac))
+            }
+            let has = false
+            let rmin = std.f64.INFINITY
+            let rmax = std.f64.NEG_INFINITY
+            let words = bitset_words(a.ints.count)
+            for w in 0..words {
+                let sm = sel[w]
+                if sm == 0u64 { continue }
+                let base = w * 64u64
+                let bits = sm
+                while bits != 0u64 {
+                    let tz = bits.trailing_zeros()
+                    bits &= bits - 1u64
+                    if base + tz < a.ints.count {
+                        let x = a.get(base + tz)
+                        if !has { rmin = x; rmax = x; has = true }
+                        else {
+                            if x < rmin { rmin = x }
+                            if x > rmax { rmax = x }
+                        }
+                    }
+                }
+            }
+            if !has { (false, 0.0, 0.0) } else { (true, rmin, rmax) }
+        }
+    }
+}
+
+pub fn EncodedF64.byte_size(e: EncodedF64) -> u64 {
+    match e {
+        .Alp(a) => a.byte_size()
+        .Plain(v) => v.len() * 8u64
+    }
+}
+
+/// Adaptive cascading string column (auto-selects Dictionary -> FSST -> Plain).
+pub enum EncodedStr {
+    Dict(DictStr)
+    Fsst(FsstStr)
+    Plain(PlainStr)
+}
+
+pub fn EncodedStr.auto_encode(vals: [str]) -> EncodedStr {
+    if DictStr.encode(vals) is .Some(d) {
+        return .Dict(d)
+    }
+    if FsstStr.encode(vals) is .Some(f) {
+        return .Fsst(f)
+    }
+    .Plain(PlainStr.encode(vals))
+}
+
+pub fn EncodedStr.encoding_name(e: EncodedStr) -> str {
+    match e {
+        .Dict(d) => match d.codes {
+            .U8(_) => "Dict(u8,${d.num_entries()})"
+            .U16(_) => "Dict(u16,${d.num_entries()})"
+            .U32(_) => "Dict(u32,${d.num_entries()})"
+        }
+        .Fsst(f) => "FSST(syms=${f.table.sym_offsets.len() - 1u64})"
+        .Plain(_) => "Plain(str)"
+    }
+}
+
+pub fn EncodedStr.len(e: EncodedStr) -> u64 {
+    match e {
+        .Dict(d) => d.count
+        .Fsst(f) => f.count
+        .Plain(p) => p.count
+    }
+}
+
+/// Read string at `row` into owned `str` (used for materializing final query output).
+pub fn EncodedStr.get_str(e: EncodedStr, row: u64) -> str {
+    match e {
+        .Dict(d) => std.text.from_utf8_lossy(d.get_bytes(row))
+        .Plain(p) => std.text.from_utf8_lossy(p.get_bytes(row))
+        .Fsst(f) => {
+            let tmp = std.bytes.Bytes.with_capacity(64u64)
+            f.get_decompressed(row, mut tmp)
+            std.text.from_utf8_lossy(tmp.view_of())
+        }
+    }
+}
+
+pub fn EncodedStr.filter_eq(e: EncodedStr, target: [u8], negate: bool, mut sel: [u64]) {
+    match e {
+        .Dict(d) => d.filter_eq(target, negate, mut sel)
+        .Fsst(f) => f.filter_eq(target, negate, mut sel)
+        .Plain(p) => p.filter_eq(target, negate, mut sel)
+    }
+}
+
+pub fn EncodedStr.filter_pred(e: EncodedStr, pred: [u8] -> bool, mut sel: [u64]) {
+    match e {
+        .Dict(d) => d.filter_pred(pred, mut sel)
+        .Plain(p) => {
+            let words = bitset_words(p.count)
+            for w in 0..words {
+                let sm = sel[w]
+                if sm == 0u64 { continue }
+                let base = w * 64u64
+                let keep: u64 = 0u64
+                let bits = sm
+                while bits != 0u64 {
+                    let tz = bits.trailing_zeros()
+                    bits &= bits - 1u64
+                    if base + tz < p.count && pred(p.get_bytes(base + tz)) {
+                        keep |= 1u64 << tz
+                    }
+                }
+                sel[w] = keep
+            }
+        }
+        .Fsst(f) => {
+            let scratch = std.bytes.Bytes.with_capacity(128u64)
+            let words = bitset_words(f.count)
+            for w in 0..words {
+                let sm = sel[w]
+                if sm == 0u64 { continue }
+                let base = w * 64u64
+                let keep: u64 = 0u64
+                let bits = sm
+                while bits != 0u64 {
+                    let tz = bits.trailing_zeros()
+                    bits &= bits - 1u64
+                    if base + tz < f.count {
+                        f.get_decompressed(base + tz, mut scratch)
+                        if pred(scratch.view_of()) {
+                            keep |= 1u64 << tz
+                        }
+                    }
+                }
+                sel[w] = keep
+            }
+        }
+    }
+}
+
+pub fn EncodedStr.byte_size(e: EncodedStr) -> u64 {
+    match e {
+        .Dict(d) => d.byte_size()
+        .Fsst(f) => f.byte_size()
+        .Plain(p) => p.byte_size()
+    }
+}
+
+/// Bit-packed boolean column (1 bit per row = 64 rows per `u64` -> bitwise SIMD filter!).
+pub struct EncodedBool {
+    pub bits: Vec<u64>
+    pub count: u64
+}
+
+@overflow(wrap)
+pub fn EncodedBool.encode(vals: [bool]) -> EncodedBool {
+    let n = vals.len()
+    let words = bitset_words(n)
+    let bits = Vec.filled<u64>(words, 0u64)
+    for i in 0..n {
+        if vals[i] {
+            bits[i >> 6u64] |= 1u64 << (i & 63u64)
+        }
+    }
+    EncodedBool { bits, count: n }
+}
+
+@inline(always)
+pub fn EncodedBool.get(b: EncodedBool, row: u64) -> bool {
+    ((b.bits[row >> 6u64] >> (row & 63u64)) & 1u64) != 0u64
+}
+
+/// Compute-on-Encoded Boolean Filter: literally 1 SIMD `u64x4` AND/AND-NOT per 256 rows!!
+pub fn EncodedBool.filter_eq(b: EncodedBool, target: bool, mut sel: [u64]) {
+    if target {
+        sel_and_with(mut sel, b.bits.view_of())
+    } else {
+        sel_and_not_with(mut sel, b.bits.view_of())
+    }
+}
+
+pub fn EncodedBool.byte_size(b: EncodedBool) -> u64 {
+    8u64 + b.bits.len() * 8u64
+}

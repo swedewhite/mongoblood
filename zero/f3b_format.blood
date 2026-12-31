@@ -1,0 +1,725 @@
+/// Range-GET-Native Unified Hybrid Storage Format (`.f3b` — "Firebolt-F3 + BSON + Vortex")
+/// + Apache Iceberg v3 Portable Roaring Deletion Vectors (`.roar`).
+///
+/// One immutable object on S3/GCS serves BOTH OLTP and OLAP with ZERO data duplication:
+/// - **Section 1 — Columnar Granules**: Vortex SIMD chunks (`RLE`/`FOR+BitPack`/`ALP`/`Dict`/`FSST`/`Bool`),
+///   each individually byte-range addressable and CRC-32C protected. OLAP queries Range-GET ONLY needed columns
+///   of unpruned granules!
+/// - **Section 2 — 4 KiB Zstd BSON Row Blocks**: original raw BSON documents packed into ~4 KiB Zstd blocks
+///   with per-block CRC-32C. OLTP `find({_id})` fetches ONE single ~1–4 KiB Range GET!
+/// - **Section 3 — `_id` Point-Lookup Index**: 1% `sketch.Bloom` + sorted canonical `_id` SST mapping
+///   `_id -> (row_id, block_idx, in_block_off, doc_len)` with O(log N) binary search.
+/// - **Section 4 — Analytical Metadata**: schema + Firebolt Sparse Primary Index + Zone Maps + Column Blooms
+///   + HLL sketches + per-(granule, column) `(offset, len)` byte-range table.
+/// - **Section 5 — Fixed 64-Byte Tail Footer**: offsets/lengths + CRC-32C + `b"F3B1"` magic.
+namespace mongoblood.zero
+
+pub const F3B_MAGIC: [u8; 4] = b"F3B1"
+pub const F3DV_MAGIC: [u8; 4] = b"F3DV"
+pub const F3B_FOOTER_LEN: u64 = 64u64
+pub const F3B_BSON_BLOCK_TARGET: u64 = 4096u64
+pub const MAX_F3B_META_BYTES: u64 = 33_554_432u64
+pub const MAX_F3B_BLOCK_UNCOMP: u64 = 16_777_216u64 + 64u64
+const ID_BLOOM_SEED: u64 = 0x517C_C1B7_2722_0A95u64
+
+@derive(Eq, Show)
+pub enum ZeroError {
+    InvalidFormat { msg: str }
+    ChecksumMismatch { expected: u32, actual: u32 }
+    Fenced { path: str }
+    WalCorrupt { msg: str }
+    Store { msg: str }
+    Mql { msg: str }
+    Bson { msg: str }
+    F3 { msg: str }
+}
+
+/// Fixed 64-byte tail footer located at `[file_len - 64 .. file_len)` of every `.f3b` object.
+@derive(Copy, Eq, Show)
+pub struct F3bFooter {
+    pub point_idx_off: u64
+    pub point_idx_len: u64
+    pub meta_off: u64
+    pub meta_len: u64
+    pub total_rows: u64
+    pub segment_id: u64
+    pub num_cols: u32
+    pub num_granules: u32
+}
+
+/// Exact byte range of one 4 KiB Zstd-compressed BSON row block inside an `.f3b` object.
+@derive(Copy, Eq, Show)
+pub struct F3bBlockRange {
+    pub offset: u64
+    pub len: u32
+}
+
+/// Compact `Copy` location payload for one entry in the flat-slab `_id` SST index.
+@derive(Copy, Eq, Show)
+pub struct F3bIdLoc {
+    pub row_id: u32
+    pub block_idx: u32
+    pub in_block_off: u32
+    pub doc_len: u32
+}
+
+/// Internal sort tuple used while building Section 3.
+priv struct RawIdEntry {
+    id_key: Vec<u8>
+    loc: F3bIdLoc
+}
+
+/// Loaded Section 3 (`_id` 1% Bloom + BSON block table + flat-slab sorted `_id` SST).
+/// Uses 3 contiguous buffers (`key_slab`, `key_offs`, `locs`) instead of N per-key heap allocations!
+pub struct F3bIdIndex {
+    pub bloom: Option<sketch.Bloom>
+    pub blocks: Vec<F3bBlockRange>
+    pub key_slab: Vec<u8>
+    pub key_offs: Vec<u32>
+    pub locs: Vec<F3bIdLoc>
+}
+
+/// Per-(granule, column) analytical stats + exact HTTP `Range` GET byte coordinates!
+pub struct F3bColMeta {
+    pub zone_map: mongoblood.columnar.ColZoneMap
+    pub chunk_off: u64
+    pub chunk_len: u32
+}
+
+/// Per-granule analytical metadata (NO column payloads loaded until needed!).
+pub struct F3bGranuleMeta {
+    pub row_start: u64
+    pub row_count: u64
+    pub cols: Vec<F3bColMeta>
+}
+
+/// Loaded Section 4 (Analytical Metadata — cached in RAM/NVMe for instant granule pruning & projection!).
+pub struct F3bMeta {
+    pub segment_id: u64
+    pub sort_key: str
+    pub granule_rows: u64
+    pub total_rows: u64
+    pub schema: Vec<mongoblood.columnar.ColSchema>
+    pub sparse_index: Vec<mongoblood.columnar.SparseIndexEntry>
+    pub granules: Vec<F3bGranuleMeta>
+}
+
+pub fn F3bMeta.find_col(m: F3bMeta, name: str) -> Option<u64> {
+    for i in 0..m.schema.len() {
+        if m.schema[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+// ============================================================================
+// `.f3b` Single-Object Hybrid Encoder (Columnar Chunks + Zstd BSON Blocks + Indexes + Footer)
+// ============================================================================
+
+priv fn push_len_slice(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+}
+
+priv fn col_type_to_u8(ct: mongoblood.columnar.ColType) -> u8 {
+    match ct { .I64 => 1u8, .F64 => 2u8, .Str => 3u8, .Bool => 4u8 }
+}
+
+priv fn col_type_from_u8(tag: u8) -> mongoblood.columnar.ColType fails { ZeroError } {
+    match tag {
+        1u8 => .I64
+        2u8 => .F64
+        3u8 => .Str
+        4u8 => .Bool
+        _ => fail .InvalidFormat { msg: "invalid ColType tag $tag" }
+    }
+}
+
+priv fn flush_bson_block(
+    mut out: std.bytes.Bytes,
+    mut raw_blk: std.bytes.Bytes,
+    mut blocks: Vec<F3bBlockRange>,
+) {
+    if raw_blk.len() == 0u64 { return }
+    let off = out.len()
+    let comp = std.compress.zstd.compress(raw_blk.view_of())
+    let blk = std.bytes.Bytes.with_capacity(8u64 + comp.len())
+    blk.push_u32_le(raw_blk.len().to_u32())
+    blk.push_bytes(comp.view_of())
+    let crc = std.hash.crc32c(blk.view_of())
+    blk.push_u32_le(crc)
+    let blen = blk.len().to_u32()
+    out.push_bytes(blk.view_of())
+    blocks.push(F3bBlockRange { offset: off, len: blen })
+    raw_blk.clear()
+}
+
+/// Encode an `F3Segment` (built with `keep_raw_bson = true`) into a Range-GET-native `.f3b` binary object!
+pub fn encode_f3b(seg: mongoblood.columnar.F3Segment) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8192u64 + seg.encoded_bytes() * 2u64)
+    out.push_bytes(F3B_MAGIC)
+
+    // ------------------------------------------------------------------------
+    // Section 1: Column-Major Contiguous Vortex Columnar Stripes!
+    // Laying out `[g0.c0, g1.c0, ..., gN.c0 | g0.c1, ...]` makes every contiguous
+    // granule range `[g0..g1)` for column `ci` fetchable in ONE single HTTP Range GET!
+    // ------------------------------------------------------------------------
+    let ng = seg.granules.len()
+    let nc = seg.schema.len()
+    let granule_metas = Vec.with_capacity<F3bGranuleMeta>(ng)
+    let running_row: u64 = 0u64
+    for gi in 0..ng {
+        let g = seg.granules[gi]
+        let col_metas = Vec.with_capacity<F3bColMeta>(nc)
+        for ci in 0..nc {
+            col_metas.push(F3bColMeta {
+                zone_map: g.columns[ci].zone_map.clone(),
+                chunk_off: 0u64,
+                chunk_len: 0u32,
+            })
+        }
+        granule_metas.push(F3bGranuleMeta {
+            row_start: running_row,
+            row_count: g.row_count,
+            cols: move col_metas,
+        })
+        running_row += g.row_count
+    }
+
+    for ci in 0..nc {
+        for gi in 0..ng {
+            let off = out.len()
+            let chunk_bytes = mongoblood.columnar.encode_col_chunk_bytes(seg.granules[gi].columns[ci])
+            let clen = chunk_bytes.len().to_u32()
+            out.push_bytes(chunk_bytes.view_of())
+            granule_metas[gi].cols[ci].chunk_off = off
+            granule_metas[gi].cols[ci].chunk_len = clen
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Section 2: 4 KiB Zstd-Compressed BSON Row Blocks (for 1-GET OLTP `_id` lookups!)
+    // ------------------------------------------------------------------------
+    let blocks: Vec<F3bBlockRange> = []
+    let id_entries = Vec.with_capacity<RawIdEntry>(seg.total_rows)
+    let cur_blk = std.bytes.Bytes.with_capacity(F3B_BSON_BLOCK_TARGET + 512u64)
+    let kb = std.bytes.Bytes.with_capacity(64u64)
+    let row_id: u32 = 0u32
+
+    for gi in 0..ng {
+        let g = seg.granules[gi]
+        let has_raw = g.raw_bson_offsets.len() == g.row_count + 1u64
+        if !has_raw {
+            row_id += g.row_count.to_u32()
+            continue
+        }
+        let slab = g.raw_bson_slab.view_of()
+        let offs = g.raw_bson_offsets.view_of()
+        for r in 0..g.row_count {
+            let s = offs[r].to_u64()
+            let e = offs[r + 1u64].to_u64()
+            let doc_bytes = slab[s..e]
+            let dlen = doc_bytes.len()
+            if cur_blk.len() > 0u64 && cur_blk.len() + dlen > F3B_BSON_BLOCK_TARGET {
+                flush_bson_block(mut out, mut cur_blk, mut blocks)
+            }
+            let bidx = blocks.len().to_u32()
+            let in_off = cur_blk.len().to_u32()
+            cur_blk.push_bytes(doc_bytes)
+
+            // Index canonical `_id` bytes for O(1) Bloom + O(log N) flat-slab SST lookup!
+            if mongoblood.bson.find_field_raw(doc_bytes, "_id") is .Some(rf) {
+                kb.clear()
+                mongoblood.bson.encode_raw_key(doc_bytes, rf, mut kb)
+                id_entries.push(RawIdEntry {
+                    id_key: kb.view_of().to_vec(),
+                    loc: F3bIdLoc {
+                        row_id,
+                        block_idx: bidx,
+                        in_block_off: in_off,
+                        doc_len: dlen.to_u32(),
+                    },
+                })
+            }
+            row_id += 1u32
+        }
+    }
+    flush_bson_block(mut out, mut cur_blk, mut blocks)
+
+    // Sort `_id` SST entries by canonical `_id` key for zero-alloc binary search!
+    id_entries.sort_by { a, b =>
+        let c = std.bytes.cmp(a.id_key, b.id_key)
+        if c != .Equal { c } else { a.loc.row_id.cmp(b.loc.row_id) }
+    }
+
+    // ------------------------------------------------------------------------
+    // Section 3: Flat-Slab `_id` Point-Lookup Index (1% Bloom + Blocks + KeySlab + Offs + Locs + CRC)
+    // ------------------------------------------------------------------------
+    let point_idx_off = out.len()
+    let pidx = std.bytes.Bytes.with_capacity(256u64 + id_entries.len() * 30u64)
+
+    let bl_res = try sketch.Bloom.with_fpr(std.num.max(id_entries.len(), 64u64), 0.01, ID_BLOOM_SEED)
+    match move bl_res {
+        .Ok(bl) => {
+            for i in 0..id_entries.len() { bl.insert_bytes(id_entries[i].id_key.view_of()) }
+            pidx.push_byte(1u8)
+            push_len_slice(mut pidx, bl.to_bytes())
+        }
+        .Err(_) => pidx.push_byte(0u8)
+    }
+
+    pidx.push_u32_le(blocks.len().to_u32())
+    for i in 0..blocks.len() {
+        pidx.push_u64_le(blocks[i].offset)
+        pidx.push_u32_le(blocks[i].len)
+    }
+
+    // Pack all sorted keys into one contiguous slab + monotonic u32 offsets!
+    let kslab = std.bytes.Bytes.with_capacity(id_entries.len() * 10u64)
+    let koffs = Vec.with_capacity<u32>(id_entries.len() + 1u64)
+    koffs.push(0u32)
+    for i in 0..id_entries.len() {
+        kslab.push_bytes(id_entries[i].id_key.view_of())
+        koffs.push(kslab.len().to_u32())
+    }
+    push_len_slice(mut pidx, kslab.view_of())
+    pidx.push_u32_le(id_entries.len().to_u32())
+    for i in 0..koffs.len() { pidx.push_u32_le(koffs[i]) }
+    for i in 0..id_entries.len() {
+        let loc = id_entries[i].loc
+        pidx.push_u32_le(loc.row_id)
+        pidx.push_u32_le(loc.block_idx)
+        pidx.push_u32_le(loc.in_block_off)
+        pidx.push_u32_le(loc.doc_len)
+    }
+    let pidx_crc = std.hash.crc32c(pidx.view_of())
+    pidx.push_u32_le(pidx_crc)
+    let point_idx_len = pidx.len()
+    out.push_bytes(pidx.view_of())
+
+    // ------------------------------------------------------------------------
+    // Section 4: Analytical Metadata Block (Schema + Sparse Index + Zone Maps + Chunk Coords + CRC)
+    // ------------------------------------------------------------------------
+    let meta_off = out.len()
+    let mb = std.bytes.Bytes.with_capacity(512u64 + ng * (nc * 64u64 + 32u64))
+    mb.push_u64_le(seg.segment_id)
+    push_len_slice(mut mb, seg.sort_key)
+    mb.push_u64_le(seg.granule_rows)
+    mb.push_u64_le(seg.total_rows)
+
+    mb.push_u32_le(nc.to_u32())
+    for i in 0..nc {
+        let s = seg.schema[i]
+        push_len_slice(mut mb, s.name)
+        mb.push_byte(col_type_to_u8(s.col_type))
+        mb.push_byte(if s.nullable { 1u8 } else { 0u8 })
+        mb.push_u32_le(s.field_id.to_u32())
+    }
+
+    mb.push_u32_le(seg.sparse_index.len().to_u32())
+    for i in 0..seg.sparse_index.len() {
+        let se = seg.sparse_index[i]
+        mb.push_u32_le(se.granule_id)
+        mb.push_u64_le(se.row_start)
+        mb.push_u32_le(se.row_count)
+        push_len_slice(mut mb, se.first_key.view_of())
+        push_len_slice(mut mb, se.last_key.view_of())
+    }
+
+    mb.push_u32_le(ng.to_u32())
+    for gi in 0..ng {
+        let gm = granule_metas[gi]
+        mb.push_u64_le(gm.row_start)
+        mb.push_u64_le(gm.row_count)
+        for ci in 0..nc {
+            mongoblood.columnar.encode_zone_map(mut mb, gm.cols[ci].zone_map)
+            mb.push_u64_le(gm.cols[ci].chunk_off)
+            mb.push_u32_le(gm.cols[ci].chunk_len)
+        }
+    }
+    let meta_crc = std.hash.crc32c(mb.view_of())
+    mb.push_u32_le(meta_crc)
+    let meta_len = mb.len()
+    out.push_bytes(mb.view_of())
+
+    // ------------------------------------------------------------------------
+    // Section 5: Fixed 64-Byte Tail Footer
+    // ------------------------------------------------------------------------
+    let foot = std.bytes.Bytes.with_capacity(F3B_FOOTER_LEN)
+    foot.push_u64_le(point_idx_off)
+    foot.push_u64_le(point_idx_len)
+    foot.push_u64_le(meta_off)
+    foot.push_u64_le(meta_len)
+    foot.push_u64_le(seg.total_rows)
+    foot.push_u64_le(seg.segment_id)
+    foot.push_u32_le(nc.to_u32())
+    foot.push_u32_le(ng.to_u32())
+    let foot_crc = std.hash.crc32c(foot.view_of())
+    foot.push_u32_le(foot_crc)
+    foot.push_bytes(F3B_MAGIC)
+    out.push_bytes(foot.view_of())
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ============================================================================
+// Fail-Closed Range-GET Decoders (Footer, `_id` Index, Metadata, BSON Block, ColChunk)
+// ============================================================================
+
+priv fn zr_u8(mut r: std.bytes.Reader) -> u8 fails { ZeroError } {
+    let .Some(v) = r.u8() else { fail .InvalidFormat { msg: "truncated u8" } }
+    v
+}
+
+priv fn zr_u32(mut r: std.bytes.Reader) -> u32 fails { ZeroError } {
+    let .Some(v) = r.u32_le() else { fail .InvalidFormat { msg: "truncated u32" } }
+    v
+}
+
+priv fn zr_u64(mut r: std.bytes.Reader) -> u64 fails { ZeroError } {
+    let .Some(v) = r.u64_le() else { fail .InvalidFormat { msg: "truncated u64" } }
+    v
+}
+
+priv fn zr_bytes(mut r: std.bytes.Reader, max_len: u64) -> Vec<u8> fails { ZeroError } {
+    let n = zr_u32(mut r)?.to_u64()
+    if n > max_len || n > r.remaining() {
+        fail .InvalidFormat { msg: "bounded byte field overflow ($n > $max_len)" }
+    }
+    let .Some(sl) = r.take(n) else { fail .InvalidFormat { msg: "truncated bytes" } }
+    sl.to_vec()
+}
+
+priv fn zr_str(mut r: std.bytes.Reader, max_len: u64) -> str fails { ZeroError } {
+    let bs = zr_bytes(mut r, max_len)?
+    std.text.from_utf8(bs) catch { _ => fail .InvalidFormat { msg: "invalid utf-8 in f3b metadata" } }
+}
+
+priv fn verify_trailing_crc(raw: [u8]) -> [u8] fails { ZeroError } {
+    if raw.len() < 4u64 { fail .InvalidFormat { msg: "buffer shorter than 4B CRC-32C" } }
+    let end = raw.len() - 4u64
+    let expected = std.bytes.load_u32_le(raw, end)
+    let actual = std.hash.crc32c(raw[0..end])
+    if actual != expected {
+        fail .ChecksumMismatch { expected, actual }
+    }
+    raw[0..end]
+}
+
+/// Decode and CRC-verify the fixed 64-byte `.f3b` tail footer.
+pub fn decode_f3b_footer(raw: [u8], file_size: u64) -> F3bFooter fails { ZeroError } {
+    if raw.len() != F3B_FOOTER_LEN {
+        fail .InvalidFormat { msg: "f3b footer must be 64 bytes, got ${raw.len()}" }
+    }
+    if !std.bytes.eq(raw[60u64..64u64], F3B_MAGIC) {
+        fail .InvalidFormat { msg: "invalid F3B1 footer magic" }
+    }
+    let expected = std.bytes.load_u32_le(raw, 56u64)
+    let actual = std.hash.crc32c(raw[0..56u64])
+    if actual != expected {
+        fail .ChecksumMismatch { expected, actual }
+    }
+    let point_idx_off = std.bytes.load_u64_le(raw, 0u64)
+    let point_idx_len = std.bytes.load_u64_le(raw, 8u64)
+    let meta_off = std.bytes.load_u64_le(raw, 16u64)
+    let meta_len = std.bytes.load_u64_le(raw, 24u64)
+    let total_rows = std.bytes.load_u64_le(raw, 32u64)
+    let segment_id = std.bytes.load_u64_le(raw, 40u64)
+    let num_cols = std.bytes.load_u32_le(raw, 48u64)
+    let num_granules = std.bytes.load_u32_le(raw, 52u64)
+
+    if point_idx_len > MAX_F3B_META_BYTES || meta_len > MAX_F3B_META_BYTES {
+        fail .InvalidFormat { msg: "f3b footer section exceeds MAX_F3B_META_BYTES" }
+    }
+    if point_idx_off + point_idx_len > file_size || meta_off + meta_len > file_size {
+        fail .InvalidFormat { msg: "f3b footer section out of file bounds" }
+    }
+    F3bFooter { point_idx_off, point_idx_len, meta_off, meta_len, total_rows, segment_id, num_cols, num_granules }
+}
+
+/// Fetch & verify ONLY the 64-byte tail footer of an `.f3b` object via `ObjectStore.get_range`!
+pub fn f3b_read_footer(
+    path: str,
+    file_size: u64,
+) -> F3bFooter needs { mongoblood.lakehouse.ObjectStore } fails { ZeroError } {
+    if file_size < F3B_FOOTER_LEN + 4u64 {
+        fail .InvalidFormat { msg: "f3b file too small ($file_size B)" }
+    }
+    let raw = mongoblood.lakehouse.ObjectStore.get_range(path, file_size - F3B_FOOTER_LEN, F3B_FOOTER_LEN) catch {
+        e => fail .Store { msg: "$e" }
+    }
+    decode_f3b_footer(raw.view_of(), file_size)?
+}
+
+/// Fetch & verify Section 3 (`_id` Bloom + sorted SST + BSON block table) via 1 `ObjectStore.get_range`!
+pub fn f3b_read_id_index(
+    path: str,
+    footer: F3bFooter,
+) -> F3bIdIndex needs { mongoblood.lakehouse.ObjectStore } fails { ZeroError } {
+    let raw = mongoblood.lakehouse.ObjectStore.get_range(path, footer.point_idx_off, footer.point_idx_len) catch {
+        e => fail .Store { msg: "$e" }
+    }
+    let payload = verify_trailing_crc(raw.view_of())?
+    let r = std.bytes.Reader.new(payload)
+
+    let bloom: Option<sketch.Bloom> = if zr_u8(mut r)? != 0u8 {
+        let bb = zr_bytes(mut r, MAX_F3B_META_BYTES)?
+        let bl = sketch.Bloom.from_bytes(bb) catch { _ => fail .InvalidFormat { msg: "corrupt _id bloom" } }
+        .Some(move bl)
+    } else { .None }
+
+    let nblk = zr_u32(mut r)?.to_u64()
+    if nblk > r.remaining() / 12u64 { fail .InvalidFormat { msg: "truncated block table" } }
+    let blocks = Vec.with_capacity<F3bBlockRange>(nblk)
+    for _ in 0..nblk {
+        let bo = zr_u64(mut r)?
+        let bl = zr_u32(mut r)?
+        blocks.push(F3bBlockRange { offset: bo, len: bl })
+    }
+
+    let key_slab = zr_bytes(mut r, MAX_F3B_META_BYTES)?
+    let nent = zr_u32(mut r)?.to_u64()
+    if nent + 1u64 > r.remaining() / 4u64 { fail .InvalidFormat { msg: "truncated _id key_offs" } }
+    let key_offs = Vec.with_capacity<u32>(nent + 1u64)
+    let prev_off: u32 = 0u32
+    let slab_len_u32 = key_slab.len().to_u32()
+    for i in 0..(nent + 1u64) {
+        let o = zr_u32(mut r)?
+        if o < prev_off || o > slab_len_u32 || (i == 0u64 && o != 0u32) {
+            fail .InvalidFormat { msg: "non-monotonic or out-of-bounds _id key_offs" }
+        }
+        prev_off = o
+        key_offs.push(o)
+    }
+    if nent > r.remaining() / 16u64 { fail .InvalidFormat { msg: "truncated _id locs" } }
+    let locs = Vec.with_capacity<F3bIdLoc>(nent)
+    for _ in 0..nent {
+        let row_id = zr_u32(mut r)?
+        let block_idx = zr_u32(mut r)?
+        let in_block_off = zr_u32(mut r)?
+        let doc_len = zr_u32(mut r)?
+        if block_idx.to_u64() >= nblk {
+            fail .InvalidFormat { msg: "_id SST block_idx out of bounds" }
+        }
+        locs.push(F3bIdLoc { row_id, block_idx, in_block_off, doc_len })
+    }
+    F3bIdIndex { bloom, blocks, key_slab, key_offs, locs }
+}
+
+/// Fetch & verify Section 4 (Analytical Metadata) via 1 `ObjectStore.get_range`!
+pub fn f3b_read_meta(
+    path: str,
+    footer: F3bFooter,
+) -> F3bMeta needs { mongoblood.lakehouse.ObjectStore } fails { ZeroError } {
+    let raw = mongoblood.lakehouse.ObjectStore.get_range(path, footer.meta_off, footer.meta_len) catch {
+        e => fail .Store { msg: "$e" }
+    }
+    let payload = verify_trailing_crc(raw.view_of())?
+    let r = std.bytes.Reader.new(payload)
+
+    let segment_id = zr_u64(mut r)?
+    let sort_key = zr_str(mut r, 1024u64)?
+    let granule_rows = zr_u64(mut r)?
+    let total_rows = zr_u64(mut r)?
+
+    let nc = zr_u32(mut r)?.to_u64()
+    if nc > mongoblood.columnar.MAX_F3V_SCHEMA_COLS {
+        fail .InvalidFormat { msg: "schema cols exceed limit" }
+    }
+    let schema = Vec.with_capacity<mongoblood.columnar.ColSchema>(nc)
+    for _ in 0..nc {
+        let name = zr_str(mut r, 1024u64)?
+        let col_type = col_type_from_u8(zr_u8(mut r)?)?
+        let nullable = zr_u8(mut r)? != 0u8
+        let field_id = zr_u32(mut r)?.to_i32()
+        schema.push(mongoblood.columnar.ColSchema { name, col_type, nullable, field_id })
+    }
+
+    let nsp = zr_u32(mut r)?.to_u64()
+    if nsp > mongoblood.columnar.MAX_F3V_GRANULES {
+        fail .InvalidFormat { msg: "sparse index exceeds limit" }
+    }
+    let sparse_index = Vec.with_capacity<mongoblood.columnar.SparseIndexEntry>(nsp)
+    for _ in 0..nsp {
+        let granule_id = zr_u32(mut r)?
+        let row_start = zr_u64(mut r)?
+        let row_count = zr_u32(mut r)?
+        let first_key = zr_bytes(mut r, 4096u64)?
+        let last_key = zr_bytes(mut r, 4096u64)?
+        sparse_index.push(mongoblood.columnar.SparseIndexEntry { granule_id, row_start, row_count, first_key, last_key })
+    }
+
+    let ng = zr_u32(mut r)?.to_u64()
+    if ng > mongoblood.columnar.MAX_F3V_GRANULES {
+        fail .InvalidFormat { msg: "granules exceed limit" }
+    }
+    let granules = Vec.with_capacity<F3bGranuleMeta>(ng)
+    for _ in 0..ng {
+        let row_start = zr_u64(mut r)?
+        let row_count = zr_u64(mut r)?
+        let cols = Vec.with_capacity<F3bColMeta>(nc)
+        for _ in 0..nc {
+            let zm = mongoblood.columnar.decode_zone_map(mut r) catch {
+                e => fail .F3 { msg: "$e" }
+            }
+            let chunk_off = zr_u64(mut r)?
+            let chunk_len = zr_u32(mut r)?
+            cols.push(F3bColMeta { zone_map: move zm, chunk_off, chunk_len })
+        }
+        granules.push(F3bGranuleMeta { row_start, row_count, cols })
+    }
+
+    F3bMeta { segment_id, sort_key, granule_rows, total_rows, schema, sparse_index, granules }
+}
+
+/// Zero-allocation binary search on the flat-slab sorted `_id` SST!
+pub fn F3bIdIndex.find_entry(idx: F3bIdIndex, id_key: [u8]) -> Option<F3bIdLoc> {
+    if idx.bloom is .Some(bl) {
+        if !bl.contains_bytes(id_key) { return .None }
+    }
+    let slab = idx.key_slab.view_of()
+    let offs = idx.key_offs.view_of()
+    let lo: u64 = 0u64
+    let hi: u64 = idx.locs.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let s = offs[mid].to_u64()
+        let e = offs[mid + 1u64].to_u64()
+        match std.bytes.cmp(slab[s..e], id_key) {
+            .Equal => return .Some(idx.locs[mid])
+            .Less => lo = mid + 1u64
+            .Greater => hi = mid
+        }
+    }
+    .None
+}
+
+/// Zero-copy OLTP `_id` point lookup directly against an `.f3b` object on S3/GCS!
+/// Never downloads columnar data: fetches footer + `_id` index (cached!) -> checks Bloom + Deletion Vector ->
+/// fetches **ONE ~1–4 KiB Zstd BSON block** via `ObjectStore.get_range`!
+pub fn f3b_point_lookup(
+    path: str,
+    file_size: u64,
+    id_val: mongoblood.bson.Value,
+    dv_opt: Option<view bitmap.Roaring> = .None,
+) -> Option<Vec<u8>> needs { mongoblood.lakehouse.ObjectStore } fails { ZeroError } {
+    let kb = std.bytes.Bytes.with_capacity(64u64)
+    mongoblood.bson.encode_canonical_key(id_val, mut kb)
+    let id_key = kb.view_of()
+
+    let footer = f3b_read_footer(path, file_size)?
+    let id_idx = f3b_read_id_index(path, footer)?
+    let .Some(entry) = id_idx.find_entry(id_key) else {
+        return .None
+    }
+    // Check Iceberg v3 Roaring Deletion Vector before issuing any block Range GET!
+    if dv_opt is .Some(dv) {
+        if dv.contains(entry.row_id) { return .None }
+    }
+    let blk_rng = id_idx.blocks[entry.block_idx.to_u64()]
+    let blk_raw = mongoblood.lakehouse.ObjectStore.get_range(path, blk_rng.offset, blk_rng.len.to_u64()) catch {
+        e => fail .Store { msg: "$e" }
+    }
+    let blk_payload = verify_trailing_crc(blk_raw.view_of())?
+    if blk_payload.len() < 4u64 {
+        fail .InvalidFormat { msg: "truncated BSON block header" }
+    }
+    let uncomp_len = std.bytes.load_u32_le(blk_payload, 0u64).to_u64()
+    if uncomp_len > MAX_F3B_BLOCK_UNCOMP {
+        fail .InvalidFormat { msg: "BSON block uncompressed len exceeds cap" }
+    }
+    let decomp = std.compress.zstd.decompress(blk_payload[4u64..blk_payload.len()], uncomp_len) catch {
+        e => fail .InvalidFormat { msg: "zstd decompress failed: $e" }
+    }
+    let s = entry.in_block_off.to_u64()
+    let e = s + entry.doc_len.to_u64()
+    if e > decomp.len() {
+        fail .InvalidFormat { msg: "_id entry offset out of decompressed block bounds" }
+    }
+    .Some(decomp.view_of()[s..e].to_vec())
+}
+
+/// Fetch & CRC-verify ONE single projected column chunk `(granule gi, column ci)` via `ObjectStore.get_range`!
+pub fn f3b_read_col_chunk(
+    path: str,
+    meta: F3bMeta,
+    gi: u64,
+    ci: u64,
+) -> mongoblood.columnar.ColChunk needs { mongoblood.lakehouse.ObjectStore } fails { ZeroError } {
+    let cm = meta.granules[gi].cols[ci]
+    let raw = mongoblood.lakehouse.ObjectStore.get_range(path, cm.chunk_off, cm.chunk_len.to_u64()) catch {
+        e => fail .Store { msg: "$e" }
+    }
+    mongoblood.columnar.decode_col_chunk_bytes(cm.zone_map.clone(), raw.view_of()) catch {
+        e => fail .F3 { msg: "$e" }
+    }
+}
+
+/// Fetch & CRC-verify a contiguous column-major stripe of granules `[g_start .. g_end)` for column `ci`
+/// in **ONE SINGLE coalesced `ObjectStore.get_range` HTTP request**!
+/// Cuts full-table S3 requests by up to 125x (e.g. 376 GETs -> 3 GETs)!
+pub fn f3b_read_col_stripe(
+    path: str,
+    meta: F3bMeta,
+    ci: u64,
+    g_start: u64,
+    g_end: u64,
+) -> (Vec<mongoblood.columnar.ColChunk>, u64) needs { mongoblood.lakehouse.ObjectStore } fails { ZeroError } {
+    if g_start >= g_end { return ([], 0u64) }
+    let first = meta.granules[g_start].cols[ci]
+    let last = meta.granules[g_end - 1u64].cols[ci]
+    let stripe_off = first.chunk_off
+    let stripe_end = last.chunk_off + last.chunk_len.to_u64()
+    if stripe_end < stripe_off {
+        fail .InvalidFormat { msg: "non-monotonic column stripe offsets in f3b" }
+    }
+    let stripe_len = stripe_end - stripe_off
+    let raw = mongoblood.lakehouse.ObjectStore.get_range(path, stripe_off, stripe_len) catch {
+        e => fail .Store { msg: "$e" }
+    }
+    if raw.len() < stripe_len {
+        fail .InvalidFormat { msg: "truncated coalesced column stripe Range GET" }
+    }
+    let raw_v = raw.view_of()
+    let out = Vec.with_capacity<mongoblood.columnar.ColChunk>(g_end - g_start)
+    for gi in g_start..g_end {
+        let cm = meta.granules[gi].cols[ci]
+        let rel_s = cm.chunk_off - stripe_off
+        let rel_e = rel_s + cm.chunk_len.to_u64()
+        let ch = mongoblood.columnar.decode_col_chunk_bytes(cm.zone_map.clone(), raw_v[rel_s..rel_e]) catch {
+            e => fail .F3 { msg: "$e" }
+        }
+        out.push(move ch)
+    }
+    (out, stripe_len)
+}
+
+// ============================================================================
+// Apache Iceberg v3 Portable Roaring Deletion Vectors (`.roar`)
+// ============================================================================
+
+/// Encode a `bitmap.Roaring` Deletion Vector using the standard CRoaring / Iceberg v3 portable
+/// format wrapped with `F3DV` magic, `segment_id`, and trailing CRC-32C.
+pub fn encode_deletion_vector(segment_id: u64, dv: bitmap.Roaring) -> Vec<u8> {
+    let portable = dv.encode_portable()
+    let out = std.bytes.Bytes.with_capacity(16u64 + portable.len())
+    out.push_bytes(F3DV_MAGIC)
+    out.push_u64_le(segment_id)
+    out.push_bytes(portable.view_of())
+    let crc = std.hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Verify CRC-32C and decode a portable Roaring Deletion Vector.
+pub fn decode_deletion_vector(raw: [u8]) -> (u64, bitmap.Roaring) fails { ZeroError } {
+    if raw.len() < 16u64 { fail .InvalidFormat { msg: "truncated deletion vector" } }
+    if !std.bytes.eq(raw[0..4u64], F3DV_MAGIC) {
+        fail .InvalidFormat { msg: "invalid F3DV magic" }
+    }
+    let payload = verify_trailing_crc(raw)?
+    let seg_id = std.bytes.load_u64_le(payload, 4u64)
+    let dv = bitmap.Roaring.decode_portable(payload[12u64..payload.len()]) catch {
+        _ => fail .InvalidFormat { msg: "corrupt portable Roaring bitmap in deletion vector" }
+    }
+    (seg_id, dv)
+}

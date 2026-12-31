@@ -1,0 +1,347 @@
+/// End-to-End Integration Test Suite for MongoBlood-Zero (Disaggregated Object-Storage HTAP):
+/// 1. `.f3b` hybrid format (CRC-32C, 4 KiB Zstd BSON Range GET, 1% Bloom, projected column chunks, Roaring DVs)
+/// 2. Group-Commit L0 WAL, CAS split-brain fencing (`ZeroError.Fenced`), & RPO=0 crash recovery
+/// 3. Stateless compaction + incremental Roaring Deletion Vectors + live L0 HTAP delta + column projection
+/// 4. Live loopback HTTP/1.1 S3 server with real `206 Partial Content` Range GETs + `ObjectStore.Cached` layer!
+namespace mongoblood.zero
+
+test "Zero [1]: F3B hybrid format Range-GET point lookup, CRC verification, & Iceberg v3 Roaring DVs" {
+    provide { mongoblood.lakehouse.ObjectStore.Memory } {
+        let col = mongoblood.mql.Collection.new("t", "ts", 32u64)
+        for i in 0..80i64 {
+            let _ = col.insert_json("{\"_id\":$i,\"ts\":${1000 + i},\"region\":\"us\",\"amt\":${i * 10}}")?
+        }
+        let _ = col.compact(true)
+        let f3b_bytes = encode_f3b(col.segments[0u64])
+        let path = "s3://b/t/data/seg-1.f3b"
+        mongoblood.lakehouse.ObjectStore.put(path, f3b_bytes.view_of())?
+
+        // 1a. Footer CRC-32C corruption fails closed!
+        let bad_foot = f3b_bytes.view_of()[f3b_bytes.len() - F3B_FOOTER_LEN..f3b_bytes.len()].to_vec()
+        bad_foot[0u64] = bad_foot[0u64] ^ 0xFFu8
+        assert (try decode_f3b_footer(bad_foot.view_of(), f3b_bytes.len())) is .Err(.ChecksumMismatch { .. })
+
+        // 1b. Exact OLTP `_id` point lookup via 4 KiB Zstd Range GET!
+        let found_opt = f3b_point_lookup(path, f3b_bytes.len(), .Int64(42), .None)?
+        assert found_opt is .Some(_)
+        if found_opt is .Some(raw) {
+            let doc = mongoblood.bson.decode_doc(raw.view_of())?
+            assert doc.get_cloned("_id") == .Some(.Int64(42))
+            assert doc.get_cloned("amt") == .Some(.Int64(420))
+        }
+
+        // 1c. Missing `_id` rejected cleanly!
+        assert (f3b_point_lookup(path, f3b_bytes.len(), .Int64(9999), .None)?) is .None
+
+        // 1d. Iceberg v3 portable Roaring Deletion Vector round-trip & point-lookup suppression!
+        let foot = f3b_read_footer(path, f3b_bytes.len())?
+        let id_idx = f3b_read_id_index(path, foot)?
+        let kb = std.bytes.Bytes.new()
+        mongoblood.bson.encode_canonical_key(.Int64(42), mut kb)
+        let .Some(ent42) = id_idx.find_entry(kb.view_of()) else { assert false; return }
+
+        let dv = bitmap.Roaring.new()
+        let _ = dv.insert(ent42.row_id)
+        let dv_bytes = encode_deletion_vector(1u64, dv)
+        let (dv_sid, dv_dec) = decode_deletion_vector(dv_bytes.view_of())?
+        assert dv_sid == 1u64
+        assert dv_dec.contains(ent42.row_id)
+        assert (f3b_point_lookup(path, f3b_bytes.len(), .Int64(42), .Some(dv_dec))?) is .None
+    }
+}
+
+test "Zero [2]: Group-Commit L0 BSON-WAL CAS split-brain fencing & RPO=0 stateless crash recovery" {
+    provide { mongoblood.lakehouse.ObjectStore.Memory } {
+        let root = "s3://lake/prod/accounts"
+        let w1 = ZeroWriter.create(root, "accounts", "_id", 64u64)?
+        w1.stage_upsert_json(r#"{"_id":1,"name":"Alice","bal":100}"#)?
+        w1.stage_upsert_json(r#"{"_id":2,"name":"Bob","bal":200}"#)?
+        let (s1, n1, _) = w1.commit_batch()?
+        assert s1 == 1u64 && n1 == 2u64
+
+        // Simulate a stale zombie writer attempting to overwrite seq=1 via CAS -> FENCED!
+        let zombie_ops: Vec<WalOp> = [.Upsert { raw_bson: mongoblood.bson.json_to_bson(r#"{"_id":99,"bal":0}"#)? }]
+        let fence_res = try wal_commit_batch(root, 1u64, 99u64, zombie_ops.view_of())
+        assert fence_res is .Err(.Fenced { .. })
+
+        // Commit batch 2 (update _id=1, delete _id=2, insert _id=3)
+        w1.stage_upsert_json(r#"{"_id":1,"name":"Alice","bal":350}"#)?
+        w1.stage_delete_id(.Int64(2))
+        w1.stage_upsert_json(r#"{"_id":3,"name":"Cara","bal":50}"#)?
+        let (s2, n2, _) = w1.commit_batch()?
+        assert s2 == 2u64 && n2 == 3u64
+
+        // Simulate TOTAL compute node crash: open a brand-new stateless `ZeroWriter.open(root)`!
+        let recovered = ZeroWriter.open(root, 2u64)?
+        assert recovered.next_wal_seq == 3u64
+        assert (recovered.find_by_id(.Int64(2))?) is .None
+        let d1 = recovered.find_by_id(.Int64(1))?
+        assert d1 is .Some(_)
+        if d1 is .Some(doc1) { assert doc1.get_cloned("bal") == .Some(.Int64(350)) }
+        let d3 = recovered.find_by_id(.Int64(3))?
+        assert d3 is .Some(_)
+        if d3 is .Some(doc3) { assert doc3.get_cloned("bal") == .Some(.Int64(50)) }
+    }
+}
+
+test "Zero [3]: Stateless Compactor + Roaring DVs + Real-Time L0 HTAP Delta + Column-Projected OLAP" {
+    let cache = mongoblood.lakehouse.BlockCache.new_shared(33_554_432u64)
+    defer std.sync.Shared.release_mutex(move cache)
+
+    provide { mongoblood.lakehouse.ObjectStore.Memory, mongoblood.lakehouse.ObjectStore.Cached(cache) } {
+        let root = "s3://lake/prod/orders"
+        let w = ZeroWriter.create(root, "orders", "ts", 32u64)?
+        for i in 0..100i64 {
+            let reg = if i % 2 == 0 { "us" } else { "eu" }
+            w.stage_upsert_json("{\"_id\":$i,\"ts\":${1000 + i},\"region\":\"$reg\",\"status\":\"paid\",\"qty\":1,\"price\":10.0}")?
+        }
+        let _ = w.commit_batch()?
+
+        // 1. Stateless compaction -> builds seg-1.f3b!
+        let c1 = compact_zero_table(root)?
+        assert c1.new_version == 2u64 && c1.rows_written == 100u64
+
+        // 2. Commit live L0 mutations touching seg-1 (_id=0 updated 10->100, _id=1 deleted, _id=100 inserted price=50)
+        w.stage_upsert_json(r#"{"_id":0,"ts":1000,"region":"us","status":"paid","qty":1,"price":100.0}"#)?
+        w.stage_delete_id(.Int64(1))
+        w.stage_upsert_json(r#"{"_id":100,"ts":1100,"region":"eu","status":"paid","qty":1,"price":50.0}"#)?
+        let _ = w.commit_batch()?
+
+        // 3. Stateless ZeroReader sees EXACT real-time HTAP totals BEFORE 2nd compaction!
+        //    us: 50 rows, _id=0 is 100.0 + 49*10.0 = 590.0
+        //    eu: 50 - 1 deleted (_id=1) + 1 inserted (_id=100, 50.0) = 50 rows, 49*10.0 + 50.0 = 540.0
+        let pipe = mongoblood.mql.parse_pipeline_json(
+            r#"[{"$match":{"status":"paid"}},{"$group":{"_id":"$region","cnt":{"$sum":1},"rev":{"$sum":"$price"}}},{"$sort":{"_id":1}}]"#
+        )?
+        let r_live = ZeroReader.open(root, true)?
+        let (rows_live, qrep_live) = r_live.aggregate(pipe.view_of())?
+        assert rows_live.len() == 2u64
+        assert rows_live[0u64].get_cloned("_id") == .Some(.Str("eu"))
+        assert rows_live[0u64].get_cloned("cnt") == .Some(.Int64(50))
+        assert rows_live[0u64].get_cloned("rev") == .Some(.Double(540.0))
+        assert rows_live[1u64].get_cloned("_id") == .Some(.Str("us"))
+        assert rows_live[1u64].get_cloned("cnt") == .Some(.Int64(50))
+        assert rows_live[1u64].get_cloned("rev") == .Some(.Double(590.0))
+        // Proves column projection: only 3 of 6 columns fetched!
+        assert qrep_live.cols_projected == 3u64
+        assert qrep_live.cols_total == 6u64
+        assert qrep_live.bytes_fetched < qrep_live.total_storage_bytes
+
+        // 4. 2nd Stateless compaction -> writes tiny Roaring DV for seg-1 (tombstoning _id=0 & _id=1) without rewriting seg-1!
+        let c2 = compact_zero_table(root)?
+        assert c2.new_version == 3u64
+        assert c2.dvs_updated == 1u64
+        assert c2.rows_tombstoned == 2u64
+        assert c2.rows_written == 2u64
+
+        // Pure snapshot reader (include_l0_wal = false) gets the exact same totals!
+        let r_snap = ZeroReader.open(root, false)?
+        let (rows_snap, _) = r_snap.aggregate(pipe.view_of())?
+        assert rows_snap.len() == 2u64
+        assert rows_snap[0u64].get_cloned("rev") == .Some(.Double(540.0))
+        assert rows_snap[1u64].get_cloned("rev") == .Some(.Double(590.0))
+        assert (r_snap.find_by_id(.Int64(1))?) is .None
+        let d0 = r_snap.find_by_id(.Int64(0))?
+        assert d0 is .Some(_)
+        if d0 is .Some(doc0) { assert doc0.get_cloned("price") == .Some(.Double(100.0)) }
+    }
+}
+
+priv fn find_seq(hay: [u8], needle: [u8]) -> Option<u64> {
+    if needle.is_empty() || hay.len() < needle.len() { return .None }
+    let lim = hay.len() - needle.len() + 1u64
+    for i in 0..lim {
+        if std.bytes.eq(hay[i..i + needle.len()], needle) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn parse_range_header(hdrs: str) -> Option<(u64, u64)> {
+    let .Some(ri) = find_seq(hdrs, b"Range: bytes=") else { return .None }
+    let start = ri + 13u64
+    let cr = std.bytes.find_byte(hdrs, start, hdrs.len(), '\r')
+    let dash = std.bytes.find_byte(hdrs, start, cr, '-')
+    if dash >= cr { return .None }
+    let a_s: view str = hdrs[start..dash]
+    let b_s: view str = hdrs[dash + 1u64..cr]
+    let a_opt: Option<u64> = try std.num.parse_u64(a_s.trim())
+    let b_opt: Option<u64> = try std.num.parse_u64(b_s.trim())
+    if a_opt is .Some(a) && b_opt is .Some(b) { .Some((a, b)) } else { .None }
+}
+
+test "Zero [4]: Live HTTP/1.1 S3 server with real 206 Partial Content Range GETs + ObjectStore.Cached!" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let s3_mem = std.sync.Shared.new_mutex(
+            std.SecureMap.with_key<str, Vec<u8>>(mongoblood.opstore.fresh_sip_key())
+        )
+        defer std.sync.Shared.release_mutex(move s3_mem)
+        let range_206_count = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move range_206_count)
+        let stop_srv = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop_srv)
+
+        scope {
+            let srv = fork {
+                let sm = s3_mem.share()
+                defer std.sync.Shared.release_mutex(move sm)
+                let rc = range_206_count.share()
+                defer std.sync.Shared.release_atomic(move rc)
+                let st = stop_srv.share()
+                defer std.sync.Shared.release_atomic(move st)
+
+                while !(st.with { a => a.load(std.sync.Ordering.Acquire) }) {
+                    let cfd = std.sys.Net.accept(listener) catch { _ => break }
+                    defer std.sys.Net.close_quiet(move cfd)
+                    let rx = std.bytes.Bytes.with_capacity(8192u64)
+                    let he_opt: Option<u64> = .None
+                    while he_opt is .None {
+                        let n = std.sys.Net.recv_upto(cfd, mut rx, 65_536u64) catch { _ => break }
+                        if n == 0u64 { break }
+                        he_opt = find_seq(rx.view_of(), b"\r\n\r\n")
+                    }
+                    let .Some(he) = he_opt else { continue }
+                    let hdr_str = std.text.from_utf8_slice(rx.view_of()[0..he]) catch { _ => continue }
+                    let first_cr = std.bytes.find_byte(hdr_str, 0u64, hdr_str.len(), '\r')
+                    let sp1 = std.bytes.find_byte(hdr_str, 0u64, first_cr, ' ')
+                    let sp2 = std.bytes.find_byte(hdr_str, sp1 + 1u64, first_cr, ' ')
+                    if sp2 >= first_cr { continue }
+                    let method: view str = hdr_str[0u64..sp1]
+                    let target: view str = hdr_str[sp1 + 1u64..sp2]
+
+                    let clen: u64 = 0u64
+                    if find_seq(hdr_str, b"Content-Length:") is .Some(ci) {
+                        let cr = std.bytes.find_byte(hdr_str, ci + 15u64, hdr_str.len(), '\r')
+                        let vs: view str = hdr_str[ci + 15u64..cr]
+                        let co: Option<u64> = try std.num.parse_u64(vs.trim())
+                        if co is .Some(v) { clen = v }
+                    }
+                    let need = he + 4u64 + clen
+                    while rx.len() < need {
+                        let n = std.sys.Net.recv_upto(cfd, mut rx, need - rx.len()) catch { _ => break }
+                        if n == 0u64 { break }
+                    }
+                    let body = if rx.len() >= need { rx.view_of()[he + 4u64..need].to_vec() } else { [] }
+
+                    // Require real AWS SigV4!
+                    if !hdr_str.contains("Authorization: AWS4-HMAC-SHA256 ") {
+                        let _ = try std.sys.Net.send(cfd, b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        continue
+                    }
+
+                    if method == "PUT" {
+                        let cond = hdr_str.contains("If-None-Match: *")
+                        let conflict = std.sync.Shared.with_mutex(sm) { mut m =>
+                            if cond && m.contains_str(target) { true }
+                            else { m.insert(target.to_owned(), body.clone()); false }
+                        }
+                        if conflict {
+                            let _ = try std.sys.Net.send(cfd, b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        } else {
+                            let _ = try std.sys.Net.send(cfd, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        }
+                    } else if method == "GET" {
+                        let found: Option<Vec<u8>> = std.sync.Shared.with_mutex(sm) { mut m =>
+                            match m.index_of_str_opt(target) {
+                                .Some(si) => .Some(m.values_view()[si].clone())
+                                .None => .None
+                            }
+                        }
+                        match found {
+                            .None => {
+                                let _ = try std.sys.Net.send(cfd, b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            }
+                            .Some(full) => {
+                                match parse_range_header(hdr_str) {
+                                    .Some((rs, re)) => {
+                                        // Verify SigV4 signed the `range` header!
+                                        assert hdr_str.contains(";range;")
+                                        let _ = rc.with { a => a.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+                                        let slice_end = std.num.min(re + 1u64, full.len())
+                                        let slice = if rs < slice_end { full.view_of()[rs..slice_end] } else { [] }
+                                        let resp = std.bytes.Bytes.with_capacity(128u64 + slice.len())
+                                        resp.push_str("HTTP/1.1 206 Partial Content\r\nContent-Length: ${slice.len()}\r\nConnection: close\r\n\r\n")
+                                        resp.push_bytes(slice)
+                                        let _ = try std.sys.Net.send(cfd, resp.view_of())
+                                    }
+                                    .None => {
+                                        let resp = std.bytes.Bytes.with_capacity(128u64 + full.len())
+                                        resp.push_str("HTTP/1.1 200 OK\r\nContent-Length: ${full.len()}\r\nConnection: close\r\n\r\n")
+                                        resp.push_bytes(full.view_of())
+                                        let _ = try std.sys.Net.send(cfd, resp.view_of())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            defer std.tasks.Task.cancel(move srv)
+
+            let s3_cfg = mongoblood.lakehouse.S3Config {
+                endpoint: "http://127.0.0.1:$port",
+                bucket: "zero-bucket",
+                aws_region: "us-east-1",
+                access_key_id: "AKIA_ZERO",
+                secret_access_key: std.Redacted.new("SECRET_ZERO_KEY"),
+            }
+            let cache = mongoblood.lakehouse.BlockCache.new_shared(33_554_432u64)
+            defer std.sync.Shared.release_mutex(move cache)
+
+            provide { mongoblood.lakehouse.ObjectStore.S3(s3_cfg), mongoblood.lakehouse.ObjectStore.Cached(cache) } {
+                let root = "s3://zero-bucket/prod/events"
+                let w = ZeroWriter.create(root, "events", "ts", 64u64)?
+                for i in 0..120i64 {
+                    let reg = if i % 3 == 0 { "us" } else if i % 3 == 1 { "eu" } else { "ap" }
+                    w.stage_upsert_json("{\"_id\":$i,\"ts\":${5000 + i},\"region\":\"$reg\",\"status\":\"paid\",\"price\":15.0}")?
+                }
+                let _ = w.commit_batch()?
+                let _ = compact_zero_table(root)?
+
+                // Cold cache query over REAL HTTP 206 Range GETs!
+                mongoblood.lakehouse.BlockCache.clear_of(cache)
+                mongoblood.lakehouse.BlockCache.reset_stats_of(cache)
+                let reader = ZeroReader.open(root, false)?
+
+                let d55 = reader.find_by_id(.Int64(55))?
+                assert d55 is .Some(_)
+                if d55 is .Some(doc55) { assert doc55.get_cloned("ts") == .Some(.Int64(5055)) }
+
+                let pipe = mongoblood.mql.parse_pipeline_json(
+                    r#"[{"$match":{"ts":{"$gte":5100}}},{"$group":{"_id":null,"cnt":{"$sum":1},"rev":{"$sum":"$price"}}}]"#
+                )?
+                let (rows, qrep) = reader.aggregate_parallel(pipe.view_of())?
+                assert rows.len() == 1u64
+                assert rows[0u64].get_cloned("cnt") == .Some(.Int64(20))
+                assert rows[0u64].get_cloned("rev") == .Some(.Double(300.0))
+                assert qrep.granules_pruned_sparse >= 1u64
+                assert qrep.range_gets_issued == 2u64 // Coalesced: 1 GET per projected column stripe!
+                assert qrep.bytes_fetched < qrep.total_storage_bytes
+
+                let r206_after_cold = range_206_count.with { a => a.load(std.sync.Ordering.Acquire) }
+                assert r206_after_cold >= 4u64
+
+                // Warm cache re-run: ZERO new HTTP 206 Range GETs hit the S3 server!
+                mongoblood.lakehouse.BlockCache.reset_stats_of(cache)
+                let _ = reader.find_by_id(.Int64(55))?
+                let (rows_w, qrep_w) = reader.aggregate_parallel(pipe.view_of())?
+                assert rows_w[0u64].get_cloned("cnt") == .Some(.Int64(20))
+                assert qrep_w.range_gets_issued == 0u64
+
+                let cs_warm = mongoblood.lakehouse.BlockCache.stats_of(cache)
+                assert cs_warm.range_misses == 0u64
+                assert cs_warm.range_hits >= 1u64 // 1 Zstd BSON block from BlockCache; decoded col chunks served from parsed cache!
+                let r206_after_warm = range_206_count.with { a => a.load(std.sync.Ordering.Acquire) }
+                assert r206_after_warm == r206_after_cold
+            }
+
+            stop_srv.with { a => a.store(true, std.sync.Ordering.Release) }
+        }
+    }
+}

@@ -1,0 +1,115 @@
+namespace mongoblood.mql
+
+test "HTAP end-to-end: operational updates/deletes instantly reflected in SIMD columnar analytics" {
+    let col = Collection.new("orders", "ts", 250u64)
+    col.create_index("idx_region", "region", .Bitmap)?
+    col.create_index("idx_amount", "amount", .Range)?
+
+    // Insert 1,000 operational orders across 4 regions
+    for i in 0..1000i64 {
+        let ts = 1700000000 + i
+        let reg = if i % 4 == 0 { "us-east" } else if i % 4 == 1 { "us-west" } else if i % 4 == 2 { "eu-west" } else { "ap-south" }
+        let amount = ((i % 20) + 1) * 10 // 10..200
+        let _ = col.insert_json("{\"_id\":$i,\"ts\":$ts,\"region\":\"$reg\",\"amount\":$amount,\"status\":\"paid\"}")?
+    }
+
+    // Compact into 4 sorted Firebolt-F3 + Vortex columnar granules!
+    let compacted = col.compact(true)
+    assert compacted == 1000u64
+    assert col.segments.len() == 1u64
+    assert col.segments[0u64].granules.len() == 4u64
+
+    // Live OLTP mutations AFTER compaction (tests real-time HTAP delta + tombstones!):
+    // 1. Delete _id=900 (ts=1700000900, region="us-east", amount=10)
+    assert col.delete_by_id(.Int64(900))
+    // 2. Replace _id=904 (ts=1700000904, region="us-east", old amount=50 -> new amount=500!)
+    let _ = col.replace_by_id(
+        .Int64(904),
+        mongoblood.bson.json_to_bson(r#"{"_id":904,"ts":1700000904,"region":"us-east","amount":500,"status":"paid"}"#)?,
+    )?
+    // 3. Insert brand-new order _id=1000 (ts=1700001000, region="us-east", amount=1000)
+    let _ = col.insert_json(r#"{"_id":1000,"ts":1700001000,"region":"us-east","amount":1000,"status":"paid"}"#)?
+
+    // Run Analytical Aggregation: ts >= 1700000800 -> Firebolt sparse index MUST prune 3 of 4 granules!
+    let pipe = parse_pipeline_json(r#"[{"$match":{"ts":{"$gte":1700000800},"region":"us-east"}},{"$group":{"_id":null,"cnt":{"$sum":1},"total":{"$sum":"$amount"},"mx":{"$max":"$amount"}}}]"#)?
+    let (res, exp) = col.aggregate_with_explain(pipe.view_of())?
+    assert exp.strategy is .HtapVectorizedGlobalAgg
+    assert exp.prune_stats.total_granules == 4u64
+    assert exp.prune_stats.pruned_by_sparse == 3u64
+    assert exp.prune_stats.scanned_granules == 1u64
+    assert exp.delta_rows_scanned == 2u64 // replaced 904 + new 1000!
+
+    // Verify exact real-time HTAP answer against ground truth!
+    // Originally i in 800..1000 with i%4==0: 50 docs (800, 804, ..., 996)
+    // i%20 cycles 0,4,8,12,16 (amounts 10,50,90,130,170 -> avg 90 -> sum of 5 = 450; 10 cycles = 4500)
+    // Delete 900 (-10, -1 doc); replace 904 (50 -> 500, +450); insert 1000 (+1000, +1 doc)
+    // Expected: cnt = 50, total = 4500 - 10 + 450 + 1000 = 5940, max = 1000!
+    assert res.len() == 1u64
+    assert res[0u64].get_cloned("cnt") == .Some(.Int64(50))
+    assert res[0u64].get_cloned("total") == .Some(.Int64(5940))
+    assert res[0u64].get_cloned("mx") == .Some(.Int64(1000))
+}
+
+test "Vectorized Dictionary Direct-Array GROUP BY + $sort + $limit + parallel PoolTasks" {
+    let col = Collection.new("metrics", "ts", 200u64)
+    for i in 0..1000i64 {
+        let reg = if i % 4 == 0 { "us-east" } else if i % 4 == 1 { "us-west" } else if i % 4 == 2 { "eu-west" } else { "ap-south" }
+        let lat = (i % 4 + 1).to_f64() * 10.5
+        let _ = col.insert_json("{\"_id\":$i,\"ts\":$i,\"region\":\"$reg\",\"latency\":$lat}")?
+    }
+    let _ = col.compact(false)
+
+    let pipe = parse_pipeline_json(r#"[{"$group":{"_id":"$region","cnt":{"$sum":1},"avg_lat":{"$avg":"$latency"},"p95":{"$percentile":{"input":"$latency","p":0.95}}}},{"$sort":{"avg_lat":-1}},{"$limit":2}]"#)?
+
+    // Single-threaded vectorized dictionary direct-array GROUP BY
+    let (res1, exp1) = col.aggregate_with_explain(pipe.view_of())?
+    assert exp1.strategy is .HtapVectorizedDictGroupBy
+    assert res1.len() == 2u64
+    assert res1[0u64].get_cloned("_id") == .Some(.Str("ap-south"))
+    assert res1[0u64].get_cloned("cnt") == .Some(.Int64(250))
+
+    // Multi-threaded work-stealing parallel GROUP BY via PoolTasks!
+    provide { std.tasks.PoolTasks } {
+        let (res2, exp2) = col.aggregate_parallel(pipe.view_of())?
+        assert exp2.strategy is .HtapVectorizedDictGroupBy
+        assert res2 == res1
+    }
+}
+
+test "Operational find() with primary _id, secondary Roaring index, $project, $unwind, and $lookup hash join" {
+    let db = Database.new("shop")
+    db.ensure_collection("users", "_id")
+    db.ensure_collection("orders", "_id")
+
+    // Populate users
+    if db.collections.index_of_str_opt("users") is .Some(uslot) {
+        db.collections.with_value_mut(uslot) { mut u =>
+            let _ = try u.insert_json(r#"{"_id":1,"name":"Alice","tier":"gold"}"#)
+            let _ = try u.insert_json(r#"{"_id":2,"name":"Bob","tier":"silver"}"#)
+        }
+    }
+
+    // Populate orders
+    let orders = Collection.new("orders", "_id")
+    orders.create_index("idx_uid", "user_id", .Bitmap)?
+    let _ = orders.insert_json(r#"{"_id":100,"user_id":1,"qty":3,"price":25,"tags":["fast","htap"]}"#)?
+    let _ = orders.insert_json(r#"{"_id":101,"user_id":2,"qty":1,"price":50,"tags":["lake"]}"#)?
+
+    // Operational primary `_id` lookup
+    let (by_id, s_id) = orders.find(parse_filter_json(r#"{"_id":100}"#)?)?
+    assert s_id is .OpStorePrimaryId
+    assert by_id.len() == 1u64
+
+    // Operational secondary bitmap index lookup
+    let (by_uid, s_uid) = orders.find(parse_filter_json(r#"{"user_id":1}"#)?)?
+    assert s_uid is .OpStoreSecondaryIndex
+    assert by_uid.len() == 1u64
+
+    // Pipeline: $lookup + $project arithmetic ($multiply) + $unwind
+    let pipe = parse_pipeline_json(r#"[{"$match":{"user_id":1}},{"$lookup":{"from":"users","localField":"user_id","foreignField":"_id","as":"user_docs"}},{"$addFields":{"total":{"$multiply":["$qty","$price"]}}},{"$unwind":"$tags"}]"#)?
+    let (joined, _) = orders.aggregate_with_explain(pipe.view_of(), .Some(db))?
+    assert joined.len() == 2u64
+    assert joined[0u64].get_cloned("total") == .Some(.Int64(75))
+    assert joined[0u64].get_cloned("tags") == .Some(.Str("fast"))
+    assert joined[1u64].get_cloned("tags") == .Some(.Str("htap"))
+}

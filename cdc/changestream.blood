@@ -1,0 +1,627 @@
+/// MongoDB `$changeStream` CDC Client over `OP_MSG` with Durable Atomic Resume Tokens.
+///
+/// Features:
+/// - Reusable `OpMsgClient` (TCP `OP_MSG` client with optional CRC-32C, timeouts, & zero-copy frame forwarding)
+/// - Authentic MongoDB `$changeStream` protocol:
+///   * Initial `aggregate` with `$changeStream: { fullDocument, resumeAfter? }`
+///   * Tailable cursor `getMore` loop with `batchSize` & `maxTimeMS`
+///   * Applies `insert`, `replace`, `update` (both `fullDocument` & `updateDescription` deltas),
+///     `delete` (live tombstones!), and `invalidate` events idempotently into `MvccCollection`
+/// - Crash-safe durable resume tokens persisted atomically via `std.sys.Fs.write_atomic` (or `ObjectStore`)
+/// - Automatic reconnect & resume from last durable checkpoint on transient network/cursor failures!
+namespace mongoblood.cdc
+
+@derive(Eq, Show)
+pub enum CdcError {
+    Network { msg: str }
+    Protocol { msg: str }
+    ServerError { code: i32, msg: str }
+    Checkpoint { msg: str }
+    Store { msg: str }
+    Timeout
+}
+
+// ============================================================================
+// Reusable MongoDB `OP_MSG` TCP Client (shared by Change Streams & Proxy Router!)
+// ============================================================================
+
+/// Persistent TCP client speaking MongoDB Wire Protocol (`OP_MSG` 2013).
+pub linear struct OpMsgClient {
+    pub fd: std.os.Fd
+    pub rx: std.bytes.Bytes
+    pub next_req_id: i32
+    pub use_checksum: bool
+    pub read_timeout_ns: u64
+    pub max_message_len: u64
+}
+
+priv fn resolve_host_ipv4(host: str) -> std.sys.Ipv4Addr needs { std.sys.Dns } fails { CdcError } {
+    if (try std.sys.Ipv4Addr.parse(host)) is .Ok(ip) {
+        return ip
+    }
+    if host == "localhost" {
+        return std.sys.Ipv4Addr.LOCALHOST
+    }
+    let addrs = std.sys.Dns.resolve(host) catch {
+        e => fail .Network { msg: "DNS resolve '$host' failed: $e" }
+    }
+    for i in 0..addrs.len() {
+        if (try std.sys.Ipv4Addr.parse(addrs[i])) is .Ok(ip) {
+            return ip
+        }
+    }
+    fail .Network { msg: "no IPv4 address resolved for '$host'" }
+}
+
+/// Dial an upstream `mongod` (or MongoBlood) TCP endpoint.
+pub fn OpMsgClient.connect(
+    host: str,
+    port: u16,
+    use_checksum: bool = false,
+    read_timeout_ns: u64 = 30_000_000_000u64,
+    max_message_len: u64 = mongoblood.wire.MAX_WIRE_MESSAGE_LEN,
+) -> OpMsgClient needs { std.sys.Net, std.sys.Dns } fails { CdcError } {
+    let ip = resolve_host_ipv4(host)?
+    let addr = std.sys.SocketAddr.V4 { ip, port }
+    let timeout_opt: Option<std.os.Timespec> = if read_timeout_ns > 0u64 {
+        .Some(std.os.Timespec {
+            sec: (read_timeout_ns / 1_000_000_000u64).to_i64(),
+            nsec: (read_timeout_ns % 1_000_000_000u64).to_i64(),
+        })
+    } else {
+        .None
+    }
+    let fd = std.sys.Net.connect(addr, timeout_opt) catch {
+        e => fail .Network { msg: "connect to ${host}:${port} failed: $e" }
+    }
+    OpMsgClient {
+        fd: move fd,
+        rx: std.bytes.Bytes.with_capacity(65_536u64),
+        next_req_id: 1i32,
+        use_checksum,
+        read_timeout_ns,
+        max_message_len,
+    }
+}
+
+/// Close the TCP socket cleanly.
+pub fn OpMsgClient.close(move cli: OpMsgClient) needs { std.sys.Net } {
+    let OpMsgClient { fd, .. } = move cli
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn client_recv_bounded(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    max_bytes: u64,
+    timeout_ns: u64,
+) -> u64 needs { std.sys.Net, std.tasks.Tasks } fails { CdcError } {
+    if timeout_ns == 0u64 {
+        return std.sys.Net.recv_upto(fd, mut rx, max_bytes) catch {
+            e => fail .Network { msg: "recv failed: $e" }
+        }
+    }
+    let chunk = with_timeout(std.time.nanos(timeout_ns)) {
+        let tmp = std.bytes.Bytes.with_capacity(std.num.min(max_bytes, 65_536u64))
+        let _ = std.sys.Net.recv_upto(fd, mut tmp, max_bytes)?
+        tmp
+    } catch {
+        std.sys.IoError { .. } => fail .Network { msg: "socket read error" }
+        std.tasks.Timeout {} => fail .Timeout
+    }
+    let n = chunk.len()
+    if n > 0u64 { rx.push_bytes(chunk.view_of()) }
+    n
+}
+
+/// Send one complete raw MongoDB wire frame (`OP_MSG` or `OP_QUERY`) and read back the full raw reply frame!
+pub fn OpMsgClient.roundtrip_frame(
+    mut cli: OpMsgClient,
+    raw_frame: [u8],
+) -> Vec<u8> needs { std.sys.Net, std.tasks.Tasks } fails { CdcError } {
+    std.sys.Net.send(cli.fd, raw_frame) catch {
+        e => fail .Network { msg: "send failed: $e" }
+    }
+    while cli.rx.len() < 16u64 {
+        let n = client_recv_bounded(cli.fd, mut cli.rx, 65_536u64, cli.read_timeout_ns)?
+        if n == 0u64 { fail .Network { msg: "upstream closed connection before reply header" } }
+    }
+    let hdr = mongoblood.wire.parse_header(cli.rx.view_of(), cli.max_message_len) catch {
+        e => fail .Protocol { msg: "$e" }
+    }
+    let mlen = hdr.message_len.to_u64()
+    while cli.rx.len() < mlen {
+        let need = mlen - cli.rx.len()
+        let n = client_recv_bounded(cli.fd, mut cli.rx, std.num.max(need, 4096u64), cli.read_timeout_ns)?
+        if n == 0u64 { fail .Network { msg: "upstream closed connection mid-frame" } }
+    }
+    let reply = cli.rx.view_of()[0..mlen].to_vec()
+    cli.rx.consume(mlen)
+    reply
+}
+
+/// Send one structured BSON command document over `OP_MSG` (injecting `$db` if absent) and parse reply `Document`.
+pub fn OpMsgClient.send_command(
+    mut cli: OpMsgClient,
+    cmd: mongoblood.bson.Document,
+    db_name: str,
+) -> mongoblood.bson.Document needs { std.sys.Net, std.tasks.Tasks } fails { CdcError } {
+    let body = cmd.clone()
+    if body.get_cloned(r"$db") is .None {
+        body.push(r"$db", .Str(db_name.clone()))
+    }
+    let req_id = cli.next_req_id
+    cli.next_req_id += 1i32
+    let frame = mongoblood.wire.encode_op_msg(req_id, 0i32, body, "", [], cli.use_checksum)
+    let raw_reply = cli.roundtrip_frame(frame.view_of())?
+    let parsed = mongoblood.wire.parse_request(raw_reply.view_of(), cli.max_message_len) catch {
+        e => fail .Protocol { msg: "$e" }
+    }
+    // Check `ok == 1`
+    let ok_val = match parsed.body.get_cloned("ok") {
+        .Some(v) => v.as_f64() ?? 0.0
+        .None => 0.0
+    }
+    if ok_val < 0.5 {
+        let code = match parsed.body.get_cloned("code") {
+            .Some(v) => (v.as_i64() ?? 0).to_i32()
+            .None => 0i32
+        }
+        let errmsg = match parsed.body.get_cloned("errmsg") {
+            .Some(.Str(s)) => s
+            _ => "command failed"
+        }
+        fail .ServerError { code, msg: move errmsg }
+    }
+    parsed.body
+}
+
+/// Authenticate against an upstream token-protected `OP_MSG` server if `token` is set.
+pub fn OpMsgClient.authenticate_token(
+    mut cli: OpMsgClient,
+    token: std.Redacted<str>,
+    db_name: str = "admin",
+) needs { std.sys.Net, std.tasks.Tasks } fails { CdcError } {
+    let d = mongoblood.bson.Document.new()
+    d.push("authenticate", .Int32(1i32))
+    d.push("token", .Str(std.Redacted.expose(token).to_owned()))
+    let _ = cli.send_command(d, db_name)?
+}
+
+// ============================================================================
+// Crash-Safe Durable Resume Token Checkpointing (LocalFs + Cloud ObjectStore)
+// ============================================================================
+
+/// Serialized durable checkpoint for a MongoDB `$changeStream` resume token.
+@derive(Eq, Show, std.Json)
+pub struct ResumeTokenCheckpoint {
+    pub database: str
+    pub collection: str
+    /// Standard Base64 of the raw BSON resume token document (`{ "_data": ... }`).
+    pub token_bson_b64: str
+    pub events_applied: u64
+    pub updated_at_ns: u64
+}
+
+pub fn encode_resume_checkpoint(
+    database: str,
+    collection: str,
+    token_doc: mongoblood.bson.Document,
+    events_applied: u64,
+    updated_at_ns: u64,
+) -> str {
+    let raw_bson = mongoblood.bson.encode_doc(token_doc)
+    let b64 = std.enc.base64_str(raw_bson.view_of(), .Standard)
+    let cp = ResumeTokenCheckpoint {
+        database: database.clone(),
+        collection: collection.clone(),
+        token_bson_b64: move b64,
+        events_applied,
+        updated_at_ns,
+    }
+    std.json.encode<ResumeTokenCheckpoint>(cp)
+}
+
+pub fn decode_resume_checkpoint(json_bytes: [u8]) -> (mongoblood.bson.Document, ResumeTokenCheckpoint) fails { CdcError } {
+    let txt = std.text.from_utf8_slice(json_bytes) catch {
+        _ => fail .Checkpoint { msg: "corrupt utf-8 in resume token checkpoint" }
+    }
+    let cp = std.json.decode<ResumeTokenCheckpoint>(txt) catch {
+        e => fail .Checkpoint { msg: e.format() }
+    }
+    let raw_bson = std.enc.base64_decode_vec(cp.token_bson_b64, .Standard) catch {
+        _ => fail .Checkpoint { msg: "invalid base64 resume token" }
+    }
+    let doc = mongoblood.bson.decode_doc(raw_bson.view_of()) catch {
+        e => fail .Checkpoint { msg: "invalid BSON resume token: $e" }
+    }
+    (doc, cp)
+}
+
+/// Atomically persist a resume token checkpoint to local filesystem (`write_atomic`).
+pub fn save_resume_token_fs(
+    path: str,
+    database: str,
+    collection: str,
+    token_doc: mongoblood.bson.Document,
+    events_applied: u64,
+) needs { std.sys.Fs } fails { CdcError } {
+    let payload = encode_resume_checkpoint(database, collection, token_doc, events_applied, std.perf.now_ns())
+    std.sys.Fs.write_atomic(path, payload) catch {
+        e => fail .Checkpoint { msg: "atomic write to '$path' failed: $e" }
+    }
+}
+
+/// Load a persisted resume token checkpoint from local filesystem (`.None` if file doesn't exist yet).
+pub fn load_resume_token_fs(path: str) -> Option<mongoblood.bson.Document> needs { std.sys.Fs } fails { CdcError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 1_048_576u64) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        e => fail .Checkpoint { msg: "read '$path' failed: $e" }
+    }
+    let (doc, _) = decode_resume_checkpoint(bytes.view_of())?
+    .Some(move doc)
+}
+
+/// Persist a resume token checkpoint to any `ObjectStore` (LocalFs, S3, GCS, Memory).
+pub fn save_resume_token_store(
+    path: str,
+    database: str,
+    collection: str,
+    token_doc: mongoblood.bson.Document,
+    events_applied: u64,
+) needs { mongoblood.lakehouse.ObjectStore } fails { CdcError } {
+    let payload = encode_resume_checkpoint(database, collection, token_doc, events_applied, std.perf.now_ns())
+    mongoblood.lakehouse.ObjectStore.put(path, payload) catch {
+        e => fail .Checkpoint { msg: "object store write '$path' failed: $e" }
+    }
+}
+
+/// Load a resume token checkpoint from any `ObjectStore` (`.None` if absent).
+pub fn load_resume_token_store(
+    path: str,
+) -> Option<mongoblood.bson.Document> needs { mongoblood.lakehouse.ObjectStore } fails { CdcError } {
+    let bytes = mongoblood.lakehouse.ObjectStore.get(path, 1_048_576u64) catch {
+        mongoblood.lakehouse.LakehouseError.NotFound { .. } => return .None
+        e => fail .Checkpoint { msg: "object store read '$path' failed: $e" }
+    }
+    let (doc, _) = decode_resume_checkpoint(bytes.view_of())?
+    .Some(move doc)
+}
+
+// ============================================================================
+// Change Stream Event Application into `MvccCollection`
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum ChangeOutcome {
+    Inserted
+    Replaced
+    Updated
+    Deleted
+    Invalidated
+    Ignored
+}
+
+/// Apply one MongoDB `$changeStream` event document idempotently to `col`.
+/// Handles `insert`, `replace`, `update` (both `fullDocument` & `updateDescription` deltas),
+/// `delete` (immediately marking compacted tombstones!), and `invalidate`/`drop`.
+pub fn apply_change_event(
+    col: mongoblood.mql.MvccCollection,
+    ev: mongoblood.bson.Document,
+) -> ChangeOutcome fails { CdcError } {
+    let .Some(.Str(op)) = ev.get_cloned("operationType") else {
+        return .Ignored
+    }
+    if op == "insert" {
+        let .Some(.Doc(fd)) = ev.get_cloned("fullDocument") else {
+            fail .Protocol { msg: "insert change event missing fullDocument" }
+        }
+        let _ = col.upsert_doc(fd) catch { e => fail .Store { msg: "$e" } }
+        return .Inserted
+    }
+    if op == "replace" {
+        let .Some(.Doc(fd)) = ev.get_cloned("fullDocument") else {
+            fail .Protocol { msg: "replace change event missing fullDocument" }
+        }
+        let _ = col.upsert_doc(fd) catch { e => fail .Store { msg: "$e" } }
+        return .Replaced
+    }
+    if op == "update" {
+        // Fast path: fullDocument supplied via `fullDocument: "updateLookup"`!
+        if ev.get_cloned("fullDocument") is .Some(.Doc(fd)) {
+            let _ = col.upsert_doc(fd) catch { e => fail .Store { msg: "$e" } }
+            return .Updated
+        }
+        // Delta path: patch existing doc using `documentKey._id` + `updateDescription.{updatedFields, removedFields}`!
+        let .Some(.Doc(dk)) = ev.get_cloned("documentKey") else {
+            return .Ignored
+        }
+        let .Some(idv) = dk.get_cloned("_id") else {
+            return .Ignored
+        }
+        let base_doc = match col.find_by_id(idv.clone()) {
+            .Some(existing) => existing
+            .None => {
+                let fresh = mongoblood.bson.Document.new()
+                fresh.push("_id", idv)
+                fresh
+            }
+        }
+        if ev.get_cloned("updateDescription") is .Some(.Doc(ud)) {
+            if ud.get_cloned("updatedFields") is .Some(.Doc(uf)) {
+                for i in 0..uf.fields.len() {
+                    base_doc.set(uf.fields[i].key, uf.fields[i].value.clone())
+                }
+            }
+            if ud.get_cloned("removedFields") is .Some(.Array(rf)) {
+                for i in 0..rf.len() {
+                    if rf[i] is .Str(fname) {
+                        let _ = base_doc.remove(fname)
+                    }
+                }
+            }
+        }
+        let _ = col.upsert_doc(base_doc) catch { e => fail .Store { msg: "$e" } }
+        return .Updated
+    }
+    if op == "delete" {
+        if ev.get_cloned("documentKey") is .Some(.Doc(dk)) {
+            if dk.get_cloned("_id") is .Some(idv) {
+                let _ = col.delete_by_id(idv)
+                return .Deleted
+            }
+        }
+        return .Ignored
+    }
+    if op == "invalidate" || op == "drop" || op == "dropDatabase" {
+        return .Invalidated
+    }
+    .Ignored
+}
+
+// ============================================================================
+// Change Stream Tailing Client (`aggregate $changeStream` + `getMore` + Resume)
+// ============================================================================
+
+/// Configuration for tailing `mongod`'s `$changeStream` over `OP_MSG`.
+pub struct ChangeStreamConfig {
+    pub upstream_host: str = "127.0.0.1"
+    pub upstream_port: u16 = 27017u16
+    pub database: str
+    pub collection: str
+    /// `"updateLookup"` (default) requests full document on updates; `"default"` streams `updateDescription` deltas.
+    pub full_document: str = "updateLookup"
+    pub batch_size: i32 = 1000i32
+    pub max_await_time_ms: i32 = 500i32
+    /// Local path where resume tokens are persisted atomically (empty = in-memory only).
+    pub resume_token_path: str = ""
+    pub use_checksum: bool = false
+    pub read_timeout_ns: u64 = 30_000_000_000u64
+    pub auth_token: Option<std.Redacted<str>> = .None
+    /// Optional bounded number of batches (`0` = tail forever until `stop_flag`).
+    pub max_batches: u64 = 0u64
+    /// Maximum automatic reconnect attempts on transient socket errors.
+    pub max_reconnects: u64 = 5u64
+    pub reconnect_backoff_ms: u64 = 50u64
+}
+
+/// Summary metrics reported by a `$changeStream` tailing run.
+@derive(Copy, Eq, Show)
+pub struct ChangeStreamStats {
+    pub batches_processed: u64 = 0u64
+    pub inserts: u64 = 0u64
+    pub replaces: u64 = 0u64
+    pub updates: u64 = 0u64
+    pub deletes: u64 = 0u64
+    pub invalidations: u64 = 0u64
+    pub reconnects: u64 = 0u64
+    pub resume_tokens_saved: u64 = 0u64
+}
+
+/// Build the authentic MongoDB `OP_MSG` command document to open a `$changeStream` cursor.
+pub fn build_changestream_open_cmd(
+    cfg: ChangeStreamConfig,
+    resume_after: Option<mongoblood.bson.Document>,
+) -> mongoblood.bson.Document {
+    let cs_opts = mongoblood.bson.Document.new()
+    if !cfg.full_document.is_empty() && cfg.full_document != "default" {
+        cs_opts.push("fullDocument", .Str(cfg.full_document.clone()))
+    }
+    if resume_after is .Some(tok) {
+        cs_opts.push("resumeAfter", .Doc(tok.clone()))
+    }
+    let stage0 = mongoblood.bson.Document.new()
+    stage0.push(r"$changeStream", .Doc(move cs_opts))
+
+    let cur_opts = mongoblood.bson.Document.new()
+    cur_opts.push("batchSize", .Int32(cfg.batch_size))
+
+    let cmd = mongoblood.bson.Document.new()
+    cmd.push("aggregate", .Str(cfg.collection.clone()))
+    cmd.push("pipeline", .Array([.Doc(move stage0)]))
+    cmd.push("cursor", .Doc(move cur_opts))
+    cmd.push(r"$db", .Str(cfg.database.clone()))
+    cmd
+}
+
+/// Build the MongoDB `OP_MSG` `getMore` command document for a tailable `$changeStream` cursor.
+pub fn build_get_more_cmd(
+    cursor_id: i64,
+    cfg: ChangeStreamConfig,
+) -> mongoblood.bson.Document {
+    let cmd = mongoblood.bson.Document.new()
+    cmd.push("getMore", .Int64(cursor_id))
+    cmd.push("collection", .Str(cfg.collection.clone()))
+    cmd.push("batchSize", .Int32(cfg.batch_size))
+    cmd.push("maxTimeMS", .Int32(cfg.max_await_time_ms))
+    cmd.push(r"$db", .Str(cfg.database.clone()))
+    cmd
+}
+
+priv fn process_cursor_batch(
+    col: mongoblood.mql.MvccCollection,
+    cfg: ChangeStreamConfig,
+    batch_vals: [mongoblood.bson.Value],
+    post_batch_token: Option<mongoblood.bson.Document>,
+    mut last_token: Option<mongoblood.bson.Document>,
+    mut stats: ChangeStreamStats,
+    wake_opt: Option<view std.sync.Shared<std.sync.WaitFlag>>,
+) -> bool needs { std.sys.Fs } fails { CdcError } {
+    // Returns `true` if stream received an `invalidate` event
+    let invalidated = false
+    let events_in_batch: u64 = 0u64
+    for i in 0..batch_vals.len() {
+        if batch_vals[i] is .Doc(ev) {
+            if ev.get_cloned("_id") is .Some(.Doc(tok)) {
+                last_token = .Some(move tok)
+            }
+            let out = apply_change_event(col, ev)?
+            match out {
+                .Inserted => { stats.inserts += 1u64; events_in_batch += 1u64 }
+                .Replaced => { stats.replaces += 1u64; events_in_batch += 1u64 }
+                .Updated => { stats.updates += 1u64; events_in_batch += 1u64 }
+                .Deleted => { stats.deletes += 1u64; events_in_batch += 1u64 }
+                .Invalidated => { stats.invalidations += 1u64; invalidated = true; break }
+                .Ignored => {}
+            }
+        }
+    }
+    if post_batch_token is .Some(pbt) {
+        last_token = .Some(pbt.clone())
+    }
+    stats.batches_processed += 1u64
+
+    // Durably persist latest resume token after every batch!
+    if !cfg.resume_token_path.is_empty() {
+        if last_token is .Some(tok_ref) {
+            let total_ev = stats.inserts + stats.replaces + stats.updates + stats.deletes
+            save_resume_token_fs(cfg.resume_token_path, cfg.database, cfg.collection, tok_ref, total_ev)?
+            stats.resume_tokens_saved += 1u64
+        }
+    }
+    // Wake background MVCC compaction worker when new events landed!
+    if events_in_batch > 0u64 {
+        if wake_opt is .Some(wf) {
+            wf.with { f => f.notify_all() }
+        }
+    }
+    invalidated
+}
+
+/// Tail `mongod`'s `$changeStream` into `col` with crash-safe durable resume tokens and
+/// automatic reconnect-and-resume on transient upstream disconnects!
+pub fn tail_change_stream(
+    col: mongoblood.mql.MvccCollection,
+    cfg: ChangeStreamConfig,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    wake_flag: Option<view std.sync.Shared<std.sync.WaitFlag>> = .None,
+) -> ChangeStreamStats needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { CdcError } {
+    let stats = ChangeStreamStats {}
+    let last_token: Option<mongoblood.bson.Document> = if !cfg.resume_token_path.is_empty() {
+        load_resume_token_fs(cfg.resume_token_path)?
+    } else {
+        .None
+    }
+
+    let attempts: u64 = 0u64
+    while !(stop_flag.with { a => a.load(std.sync.Ordering.Acquire) }) {
+        if cfg.max_batches > 0u64 && stats.batches_processed >= cfg.max_batches {
+            break
+        }
+        let session_res = try tail_one_session(col, cfg, stop_flag, wake_flag, mut last_token, mut stats)
+        match session_res {
+            .Ok(clean_stop) => {
+                if clean_stop { break }
+            }
+            .Err(e) => {
+                if (stop_flag.with { a => a.load(std.sync.Ordering.Acquire) }) {
+                    break
+                }
+                if attempts >= cfg.max_reconnects {
+                    fail e
+                }
+                attempts += 1u64
+                stats.reconnects += 1u64
+                // Reload durable checkpoint from disk before reconnecting so we never regress!
+                if !cfg.resume_token_path.is_empty() {
+                    if (try load_resume_token_fs(cfg.resume_token_path)) is .Ok(.Some(disk_tok)) {
+                        last_token = .Some(move disk_tok)
+                    }
+                }
+                if cfg.reconnect_backoff_ms > 0u64 {
+                    std.time.sleep(std.time.millis(cfg.reconnect_backoff_ms.to_i64()))
+                }
+            }
+        }
+    }
+    stats
+}
+
+priv fn tail_one_session(
+    col: mongoblood.mql.MvccCollection,
+    cfg: ChangeStreamConfig,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    wake_flag: Option<view std.sync.Shared<std.sync.WaitFlag>>,
+    mut last_token: Option<mongoblood.bson.Document>,
+    mut stats: ChangeStreamStats,
+) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.tasks.Tasks } fails { CdcError } {
+    let cli = OpMsgClient.connect(cfg.upstream_host, cfg.upstream_port, cfg.use_checksum, cfg.read_timeout_ns)?
+    defer OpMsgClient.close(move cli)
+
+    if cfg.auth_token is .Some(tok) {
+        cli.authenticate_token(tok, cfg.database)?
+    }
+
+    // 1. Open `$changeStream` cursor (resuming cleanly from `last_token` if present!)
+    let open_cmd = build_changestream_open_cmd(cfg, last_token.clone())
+    let open_rep = cli.send_command(open_cmd, cfg.database)?
+    let .Some(.Doc(cur)) = open_rep.get_cloned("cursor") else {
+        fail .Protocol { msg: r"$changeStream reply missing cursor document" }
+    }
+    let cursor_id = match cur.get_cloned("id") {
+        .Some(v) => v.as_i64() ?? 0
+        .None => 0
+    }
+    let pbt: Option<mongoblood.bson.Document> = match cur.get_cloned("postBatchResumeToken") {
+        .Some(.Doc(d)) => .Some(move d)
+        _ => .None
+    }
+    let first_batch: Vec<mongoblood.bson.Value> = match cur.get_cloned("firstBatch") {
+        .Some(.Array(xs)) => xs
+        _ => []
+    }
+    let inv = process_cursor_batch(col, cfg, first_batch.view_of(), pbt, mut last_token, mut stats, wake_flag)?
+    if inv || cursor_id == 0 {
+        return true
+    }
+
+    // 2. Tail cursor via `getMore` until stop_flag, max_batches, invalidate, or cursor exhausted!
+    while !(stop_flag.with { a => a.load(std.sync.Ordering.Acquire) }) {
+        if cfg.max_batches > 0u64 && stats.batches_processed >= cfg.max_batches {
+            return true
+        }
+        let gm_cmd = build_get_more_cmd(cursor_id, cfg)
+        let gm_rep = cli.send_command(gm_cmd, cfg.database)?
+        let .Some(.Doc(gcur)) = gm_rep.get_cloned("cursor") else {
+            fail .Protocol { msg: "getMore reply missing cursor document" }
+        }
+        let next_cid = match gcur.get_cloned("id") {
+            .Some(v) => v.as_i64() ?? 0
+            .None => 0
+        }
+        let gpbt: Option<mongoblood.bson.Document> = match gcur.get_cloned("postBatchResumeToken") {
+            .Some(.Doc(d)) => .Some(move d)
+            _ => .None
+        }
+        let next_batch: Vec<mongoblood.bson.Value> = match gcur.get_cloned("nextBatch") {
+            .Some(.Array(xs)) => xs
+            _ => []
+        }
+        let ginv = process_cursor_batch(col, cfg, next_batch.view_of(), gpbt, mut last_token, mut stats, wake_flag)?
+        if ginv || next_cid == 0 {
+            return true
+        }
+        cursor_id = next_cid
+    }
+    true
+}

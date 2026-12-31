@@ -1,0 +1,80 @@
+namespace mongoblood.wire
+
+test "MongoDB OP_MSG wire protocol: handshake, Kind-1 bulk insert, index, compact, vectorized aggregate & explain" {
+    let db = mongoblood.mql.Database.new("prod")
+
+    // 1. Handshake: `hello` over OP_MSG
+    let hello_cmd = mongoblood.bson.Document.new()
+    hello_cmd.push("hello", .Int32(1i32))
+    let hello_frame = encode_op_msg(1i32, 0i32, hello_cmd)
+    let hello_resp = handle_frame(mut db, hello_frame, 100i32)?
+    let parsed_hello = parse_request(hello_resp)?
+    assert parsed_hello.header.response_to == 1i32
+    assert parsed_hello.body.get_cloned("isWritablePrimary") == .Some(.Bool(true))
+    assert parsed_hello.body.get_cloned("ok") == .Some(.Double(1.0))
+
+    // 2. Legacy `OP_QUERY` handshake (`isMaster`)
+    let im_doc = mongoblood.bson.Document.new()
+    im_doc.push("isMaster", .Int32(1i32))
+    let im_bson = mongoblood.bson.encode_doc(im_doc)
+    let oq = std.bytes.Bytes.new()
+    oq.push_u32_le(0u32) // len placeholder
+    oq.push_u32_le(2u32) // req id
+    oq.push_u32_le(0u32)
+    oq.push_u32_le(OP_QUERY.to_u32())
+    oq.push_u32_le(0u32) // flags
+    oq.push_str(r"admin.$cmd")
+    oq.push_byte(0u8)
+    oq.push_u32_le(0u32) // skip
+    oq.push_u32_le(1u32) // limit
+    oq.push_bytes(im_bson)
+    oq.put_u32_le(0u64, oq.len().to_u32())
+    let oq_resp = handle_frame(mut db, oq.view_of(), 101i32)?
+    let oq_hdr = parse_header(oq_resp)?
+    assert oq_hdr.op_code == OP_REPLY
+    assert oq_hdr.response_to == 2i32
+
+    // 3. Bulk insert via OP_MSG Section Kind-1 Document Sequence (authentic MongoDB driver format!)
+    let ins_cmd = mongoblood.bson.Document.new()
+    ins_cmd.push("insert", .Str("orders"))
+    ins_cmd.push("sortKey", .Str("ts"))
+    let seq_docs: Vec<Vec<u8>> = []
+    for i in 0..100i64 {
+        let reg = if i % 2 == 0 { "us-east" } else { "eu-west" }
+        let amt = (i + 1) * 10
+        seq_docs.push(mongoblood.bson.json_to_bson("{\"_id\":$i,\"ts\":$i,\"region\":\"$reg\",\"amount\":$amt}")?)
+    }
+    let ins_frame = encode_op_msg(3i32, 0i32, ins_cmd, "documents", seq_docs.view_of())
+    let ins_resp = parse_request(handle_frame(mut db, ins_frame, 102i32)?)?
+    assert ins_resp.body.get_cloned("n") == .Some(.Int64(100))
+
+    // 4. Trigger HTAP `compact` over OP_MSG -> builds Firebolt-F3/Vortex segment!
+    let cmp_cmd = mongoblood.bson.Document.new()
+    cmp_cmd.push("compact", .Str("orders"))
+    let cmp_resp = parse_request(handle_frame(mut db, encode_op_msg(4i32, 0i32, cmp_cmd), 103i32)?)?
+    assert cmp_resp.body.get_cloned("compactedRows") == .Some(.Int64(100))
+    assert cmp_resp.body.get_cloned("segments") == .Some(.Int64(1))
+
+    // 5. Run vectorized `aggregate` + `explain` over OP_MSG!
+    let agg_raw = mongoblood.bson.json_to_bson(
+        r#"{"aggregate":"orders","pipeline":[{"$match":{"region":"us-east"}},{"$group":{"_id":null,"cnt":{"$sum":1},"total":{"$sum":"$amount"}}}]}"#
+    )?
+    let agg_cmd = mongoblood.bson.decode_doc(agg_raw)?
+    let agg_resp = parse_request(handle_frame(mut db, encode_op_msg(5i32, 0i32, agg_cmd), 104i32)?)?
+    assert agg_resp.body.get_cloned("ok") == .Some(.Double(1.0))
+    let .Some(.Doc(cur)) = agg_resp.body.get_cloned("cursor") else { assert false; return }
+    let .Some(.Array(batch)) = cur.get_cloned("firstBatch") else { assert false; return }
+    assert batch.len() == 1u64
+    let .Doc(row0) = batch[0u64] else { assert false; return }
+    assert row0.get_cloned("cnt") == .Some(.Int64(50))
+    // Even i in 0..100: i = 0,2,...,98 -> (i+1)*10 = 10,30,...,990 -> 50 * 500 = 25000
+    assert row0.get_cloned("total") == .Some(.Int64(25000))
+
+    // 6. Run `explain` over OP_MSG!
+    let exp_raw = mongoblood.bson.json_to_bson(
+        r#"{"explain":"orders","pipeline":[{"$match":{"region":"us-east"}},{"$group":{"_id":null,"cnt":{"$sum":1}}}]}"#
+    )?
+    let exp_cmd = mongoblood.bson.decode_doc(exp_raw)?
+    let exp_resp = parse_request(handle_frame(mut db, encode_op_msg(6i32, 0i32, exp_cmd), 105i32)?)?
+    assert exp_resp.body.get_cloned("strategy") == .Some(.Str("HtapVectorizedGlobalAgg"))
+}

@@ -1,0 +1,1102 @@
+/// Pluggable Cloud & Local Object Storage Layer for Apache Iceberg v2 (`ObjectStore` service).
+///
+/// Provides four layers over one unified, fail-closed `ObjectStore` service:
+/// - `ObjectStore.LocalFs`: local POSIX/MemFs backend using `write_atomic` & `read_regular_bounded_nofollow`
+/// - `ObjectStore.Memory`: thread-safe in-memory object store with optimistic-concurrency conflict checks
+/// - `ObjectStore.S3`: AWS S3 & S3-compatible (MinIO, Cloudflare R2, Ceph, LocalStack) HTTP/1.1 REST client
+///   with full **AWS Signature Version 4 (`AWS4-HMAC-SHA256`)** signing & `If-None-Match: *` atomic commits
+/// - `ObjectStore.Gcs`: Google Cloud Storage JSON API client with `std.Redacted` Bearer OAuth2 auth &
+///   `ifGenerationMatch=0` atomic commits
+namespace mongoblood.lakehouse
+
+/// Pluggable object storage service powering `IcebergTable` across local disk, S3, and GCS.
+pub shareable service ObjectStore default ObjectStore.LocalFs {
+    /// Overwrite or create an object at `path`.
+    fn put(path: str, data: [u8]) fails { LakehouseError };
+    /// Optimistic-concurrency create-if-not-exists (S3 `If-None-Match: *`, GCS `ifGenerationMatch=0`).
+    /// Fails with `LakehouseError.Conflict` if an object already exists at `path`.
+    fn put_if_absent(path: str, data: [u8]) fails { LakehouseError };
+    /// Fetch an object up to `max_bytes`, failing `.NotFound` if absent or `.ObjectStore` if oversized.
+    fn get(path: str, max_bytes: u64) -> Vec<u8> fails { LakehouseError };
+    /// Fetch a byte range `[offset, offset + len)` via HTTP `Range: bytes=...` / `pread`.
+    /// Essential for zero-copy disaggregated OLAP column projection and 4 KiB OLTP point lookups!
+    fn get_range(path: str, offset: u64, len: u64) -> Vec<u8> fails { LakehouseError };
+    /// Check object existence and return its byte length if present.
+    fn head(path: str) -> Option<u64> fails { LakehouseError };
+    /// Delete an object (idempotent on 404).
+    fn delete(path: str) fails { LakehouseError };
+    /// Ensure directory prefix exists (no-op on cloud object stores; `make_dir_all` on LocalFs).
+    fn ensure_prefix(prefix: str) fails { LakehouseError };
+}
+
+// ============================================================================
+// URI & Path Utilities (Local POSIX + `s3://` + `gs://`)
+// ============================================================================
+
+/// Split a cloud URI scheme (`"s3://"` or `"gs://"`) from its `bucket/key` body.
+/// Returns `("", path)` for local filesystem paths.
+pub fn split_uri_scheme(path: str) -> (str, str) {
+    if path.starts_with("s3://") {
+        let rest: view str = path[5u64..path.len()]
+        return ("s3://", rest.to_owned())
+    }
+    if path.starts_with("gs://") {
+        let rest: view str = path[5u64..path.len()]
+        return ("gs://", rest.to_owned())
+    }
+    ("", path.clone())
+}
+
+/// Join `base` and `seg` cleanly for both local paths and `s3://` / `gs://` URIs.
+pub fn join_store_path(base: str, seg: str) -> str {
+    let (scheme, body) = split_uri_scheme(base)
+    if scheme.is_empty() {
+        return std.path.join(base, seg)
+    }
+    let trimmed_base = if body.ends_with("/") {
+        let v: view str = body[0u64..body.len() - 1u64]
+        v.to_owned()
+    } else {
+        body
+    }
+    let trimmed_seg = if seg.starts_with("/") {
+        let v: view str = seg[1u64..seg.len()]
+        v.to_owned()
+    } else {
+        seg.clone()
+    }
+    if trimmed_base.is_empty() {
+        "${scheme}${trimmed_seg}"
+    } else if trimmed_seg.is_empty() {
+        "${scheme}${trimmed_base}"
+    } else {
+        "${scheme}${trimmed_base}/${trimmed_seg}"
+    }
+}
+
+/// Extract an object key relative to `bucket` from either `s3://<bucket>/<key>`, `gs://<bucket>/<key>`,
+/// or a plain path `/<key>`. Rejects bucket mismatch on explicit cloud URIs!
+pub fn extract_object_key(path: str, bucket: str) -> str fails { LakehouseError } {
+    let (scheme, body) = split_uri_scheme(path)
+    if !scheme.is_empty() {
+        let slash = std.bytes.find_byte(body, 0u64, body.len(), '/')
+        if slash >= body.len() {
+            fail .ObjectStore { msg: "URI '$path' missing object key after bucket" }
+        }
+        let uri_bucket: view str = body[0u64..slash]
+        if uri_bucket != bucket {
+            fail .ObjectStore { msg: "URI bucket '$uri_bucket' does not match configured bucket '$bucket'" }
+        }
+        let key: view str = body[slash + 1u64..body.len()]
+        if key.is_empty() {
+            fail .ObjectStore { msg: "empty object key in '$path'" }
+        }
+        return key.to_owned()
+    }
+    // Plain path: strip leading `/`
+    let start: u64 = 0u64
+    while start < path.len() && path.byte(start) == '/' { start += 1u64 }
+    let key: view str = path[start..path.len()]
+    if key.is_empty() {
+        fail .ObjectStore { msg: "empty object key in '$path'" }
+    }
+    key.to_owned()
+}
+
+/// RFC 3986 percent-encoding (preserving `/` when `keep_slash` is true, as required by AWS SigV4 canonical URI).
+pub fn percent_encode_uri(input: str, keep_slash: bool) -> str {
+    let hex_chars: [u8; 16] = b"0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(input.len() + 16u64)
+    for i in 0..input.len() {
+        let c = input.byte(i)
+        let is_unreserved = (c >= 'A' && c <= 'Z')
+            || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.' || c == '~'
+            || (keep_slash && c == '/')
+        if is_unreserved {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_chars[((c >> 4u8) & 0x0Fu8).to_u64()])
+            out.push_byte(hex_chars[(c & 0x0Fu8).to_u64()])
+        }
+    }
+    out.to_str() catch { _ => "" }
+}
+
+// ============================================================================
+// Layer 1: Local Filesystem (`std.sys.Fs`)
+// ============================================================================
+
+pub layer ObjectStore.LocalFs: ObjectStore needs { std.sys.Fs } {
+    fn put(path: str, data: [u8]) fails { LakehouseError } {
+        std.sys.Fs.write_atomic(path, data) catch { e => fail .Io { msg: "$e" } }
+    }
+
+    fn put_if_absent(path: str, data: [u8]) fails { LakehouseError } {
+        if (try std.sys.Fs.stat(path)) is .Ok(_) {
+            fail .Conflict { path: path.clone() }
+        }
+        std.sys.Fs.write_atomic(path, data) catch { e => fail .Io { msg: "$e" } }
+    }
+
+    fn get(path: str, max_bytes: u64) -> Vec<u8> fails { LakehouseError } {
+        let data = std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes) catch {
+            std.sys.IoError { kind: .NotFound, .. } => fail .NotFound { path: path.clone() }
+            e => fail .Io { msg: "$e" }
+        }
+        std.bytes.Bytes.into_vec(move data)
+    }
+
+    fn get_range(path: str, offset: u64, len: u64) -> Vec<u8> fails { LakehouseError } {
+        if len == 0u64 { return [] }
+        let fd = std.sys.Fs.open(path, .Read) catch {
+            std.sys.IoError { kind: .NotFound, .. } => fail .NotFound { path: path.clone() }
+            e => fail .Io { msg: "$e" }
+        }
+        defer close_fs_fd_quiet(move fd)
+        let buf = std.bytes.Bytes.with_capacity(len)
+        let _ = std.sys.Fs.read_at(fd, offset, len, mut buf) catch {
+            e => fail .Io { msg: "$e" }
+        }
+        std.bytes.Bytes.into_vec(move buf)
+    }
+
+    fn head(path: str) -> Option<u64> fails { LakehouseError } {
+        match try std.sys.Fs.stat(path) {
+            .Ok(st) => .Some(st.len)
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => .None
+            .Err(e) => fail .Io { msg: "$e" }
+        }
+    }
+
+    fn delete(path: str) fails { LakehouseError } {
+        std.sys.Fs.remove(path) catch {
+            std.sys.IoError { kind: .NotFound, .. } => {}
+            e => fail .Io { msg: "$e" }
+        }
+    }
+
+    fn ensure_prefix(prefix: str) fails { LakehouseError } {
+        std.sys.Fs.make_dir_all(prefix) catch { e => fail .Io { msg: "$e" } }
+    }
+}
+
+// ============================================================================
+// Layer 2: Thread-Safe In-Memory Object Store (for Cloud Semantics & Testing)
+// ============================================================================
+
+pub layer ObjectStore.Memory: ObjectStore {
+    let objects: std.sync.Shared<std.sync.Mutex<std.SecureMap<str, Vec<u8>>>> =
+        std.sync.Shared.new_mutex(std.SecureMap.with_key<str, Vec<u8>>(mongoblood.opstore.fresh_sip_key()))
+
+    fn put(path: str, data: [u8]) fails { LakehouseError } {
+        std.sync.Shared.with_mutex(objects) { mut m =>
+            m.insert(path.clone(), data.to_vec())
+        }
+    }
+
+    fn put_if_absent(path: str, data: [u8]) fails { LakehouseError } {
+        let existed = std.sync.Shared.with_mutex(objects) { mut m =>
+            if m.contains_str(path) {
+                true
+            } else {
+                m.insert(path.clone(), data.to_vec())
+                false
+            }
+        }
+        if existed { fail .Conflict { path: path.clone() } }
+    }
+
+    fn get(path: str, max_bytes: u64) -> Vec<u8> fails { LakehouseError } {
+        let res: Option<Vec<u8>> = std.sync.Shared.with_mutex(objects) { mut m =>
+            match m.index_of_str_opt(path) {
+                .Some(slot) => .Some(m.values_view()[slot].clone())
+                .None => .None
+            }
+        }
+        let .Some(bytes) = res else { fail .NotFound { path: path.clone() } }
+        if bytes.len() > max_bytes {
+            fail .ObjectStore { msg: "object '$path' (${bytes.len()} B) exceeds cap ($max_bytes B)" }
+        }
+        bytes
+    }
+
+    fn get_range(path: str, offset: u64, len: u64) -> Vec<u8> fails { LakehouseError } {
+        if len == 0u64 { return [] }
+        let res: Option<Vec<u8>> = std.sync.Shared.with_mutex(objects) { mut m =>
+            match m.index_of_str_opt(path) {
+                .Some(slot) => {
+                    let obj = m.values_view()[slot]
+                    if offset >= obj.len() {
+                        .Some([])
+                    } else {
+                        let end = std.num.min(offset + len, obj.len())
+                        .Some(obj.view_of()[offset..end].to_vec())
+                    }
+                }
+                .None => .None
+            }
+        }
+        let .Some(bytes) = res else { fail .NotFound { path: path.clone() } }
+        bytes
+    }
+
+    fn head(path: str) -> Option<u64> fails { LakehouseError } {
+        std.sync.Shared.with_mutex(objects) { mut m =>
+            match m.index_of_str_opt(path) {
+                .Some(slot) => .Some(m.values_view()[slot].len())
+                .None => .None
+            }
+        }
+    }
+
+    fn delete(path: str) fails { LakehouseError } {
+        std.sync.Shared.with_mutex(objects) { mut m =>
+            let _ = m.remove(path)
+        }
+    }
+
+    fn ensure_prefix(_prefix: str) fails { LakehouseError } {}
+}
+
+// ============================================================================
+// AWS Signature Version 4 (`AWS4-HMAC-SHA256`) Pure Request Signer
+// ============================================================================
+
+/// Result of signing an AWS S3 HTTP request with AWS Signature Version 4.
+@derive(Eq, Show)
+pub struct SigV4Auth {
+    pub amz_date: str
+    pub payload_sha256: str
+    pub signed_headers: str
+    pub authorization: str
+}
+
+/// Format a `std.time.Timestamp` into AWS SigV4 basic ISO-8601 UTC format (`YYYYMMDDTHHMMSSZ`).
+pub fn format_amz_date(ts: std.time.Timestamp) -> str {
+    // RFC 3339 looks like `2026-12-31T11:29:47Z` (or with fractional `.123456Z`)
+    let rfc = std.time.format_rfc3339(ts)
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0..rfc.len() {
+        let c = rfc.byte(i)
+        if c == '-' || c == ':' { continue }
+        if c == '.' {
+            out.push_byte('Z')
+            break
+        }
+        out.push_byte(c)
+        if out.len() == 16u64 { break }
+    }
+    out.to_str() catch { _ => "19700101T000000Z" }
+}
+
+/// Compute an authentic **AWS Signature Version 4 (`AWS4-HMAC-SHA256`)** Authorization header.
+///
+/// `extra_headers` must be pre-sorted lowercase `(name, value)` pairs (for example `[("if-none-match", "*")]`),
+/// excluding `host`, `x-amz-content-sha256`, `x-amz-date`, and `x-amz-security-token` which are added automatically.
+pub fn sign_aws_sigv4(
+    method: str,
+    canonical_uri: str,
+    canonical_query: str,
+    host: str,
+    aws_region: str,
+    aws_service: str,
+    access_key_id: str,
+    secret_access_key: std.Redacted<str>,
+    session_token: Option<std.Redacted<str>>,
+    amz_date: str,
+    payload: [u8],
+    if_none_match: str = "",
+    range_hdr: str = "",
+) -> SigV4Auth {
+    let payload_hash = std.enc.hex_str(std.crypto.sha256(payload))
+    let date_stamp: view str = if amz_date.len() >= 8u64 { amz_date[0u64..8u64] } else { "19700101" }
+
+    // Canonical headers MUST be sorted lexicographically by lowercase header name:
+    // `host`, optional `if-none-match`, optional `range`, `x-amz-content-sha256`, `x-amz-date`, optional `x-amz-security-token`.
+    let ch = std.bytes.Bytes.with_capacity(256u64)
+    let sh = std.bytes.Bytes.with_capacity(128u64)
+
+    ch.push_str("host:")
+    ch.push_str(host)
+    ch.push_byte('\n')
+    sh.push_str("host")
+
+    if !if_none_match.is_empty() {
+        ch.push_str("if-none-match:")
+        ch.push_str(if_none_match)
+        ch.push_byte('\n')
+        sh.push_str(";if-none-match")
+    }
+
+    if !range_hdr.is_empty() {
+        ch.push_str("range:")
+        ch.push_str(range_hdr)
+        ch.push_byte('\n')
+        sh.push_str(";range")
+    }
+
+    ch.push_str("x-amz-content-sha256:")
+    ch.push_str(payload_hash)
+    ch.push_byte('\n')
+    sh.push_str(";x-amz-content-sha256")
+
+    ch.push_str("x-amz-date:")
+    ch.push_str(amz_date)
+    ch.push_byte('\n')
+    sh.push_str(";x-amz-date")
+
+    if session_token is .Some(st) {
+        ch.push_str("x-amz-security-token:")
+        ch.push_str(std.Redacted.expose(st))
+        ch.push_byte('\n')
+        sh.push_str(";x-amz-security-token")
+    }
+
+    let signed_headers = sh.to_str() catch { _ => "host;x-amz-content-sha256;x-amz-date" }
+    let canonical_headers = ch.to_str() catch { _ => "" }
+
+    // Step 1: Canonical Request
+    let creq = std.bytes.Bytes.with_capacity(256u64 + canonical_uri.len() + canonical_query.len())
+    creq.push_str(method)
+    creq.push_byte('\n')
+    creq.push_str(canonical_uri)
+    creq.push_byte('\n')
+    creq.push_str(canonical_query)
+    creq.push_byte('\n')
+    creq.push_str(canonical_headers)
+    creq.push_byte('\n')
+    creq.push_str(signed_headers)
+    creq.push_byte('\n')
+    creq.push_str(payload_hash)
+    let hashed_creq = std.enc.hex_str(std.crypto.sha256(creq.view_of()))
+
+    // Step 2: String to Sign
+    let cred_scope = "${date_stamp}/${aws_region}/${aws_service}/aws4_request"
+    let sts = "AWS4-HMAC-SHA256\n${amz_date}\n${cred_scope}\n${hashed_creq}"
+
+    // Step 3: 4-Stage HMAC-SHA256 Signing Key Derivation
+    let k_secret = std.bytes.Bytes.with_capacity(64u64)
+    k_secret.push_str("AWS4")
+    k_secret.push_str(std.Redacted.expose(secret_access_key))
+    let k_date = std.crypto.hmac_sha256(k_secret.view_of(), date_stamp)
+    let k_region = std.crypto.hmac_sha256(k_date, aws_region)
+    let k_service = std.crypto.hmac_sha256(k_region, aws_service)
+    let k_signing = std.crypto.hmac_sha256(k_service, "aws4_request")
+    let sig = std.enc.hex_str(std.crypto.hmac_sha256(k_signing, sts))
+
+    let authorization = "AWS4-HMAC-SHA256 Credential=${access_key_id}/${cred_scope}, SignedHeaders=${signed_headers}, Signature=${sig}"
+    SigV4Auth {
+        amz_date: amz_date.clone(),
+        payload_sha256: move payload_hash,
+        signed_headers: move signed_headers,
+        authorization: move authorization,
+    }
+}
+
+// ============================================================================
+// Lightweight Bounded HTTP/1.1 REST Transport over `std.sys.Net` + `std.sys.Dns`
+// ============================================================================
+
+priv struct ParsedEndpoint {
+    host: str
+    port: u16
+    host_header: str
+}
+
+priv fn parse_http_endpoint(endpoint: str) -> ParsedEndpoint fails { LakehouseError } {
+    if endpoint.starts_with("https://") {
+        fail .ObjectStore {
+            msg: "direct https:// endpoints require a local TLS sidecar/proxy (e.g. Envoy/stunnel on http://127.0.0.1:...) because Blood 0.0.28 TLS is unaudited"
+        }
+    }
+    let body: view str = if endpoint.starts_with("http://") {
+        endpoint[7u64..endpoint.len()]
+    } else {
+        endpoint[0u64..endpoint.len()]
+    }
+    // Trim any trailing slash
+    let end = std.bytes.find_byte(body, 0u64, body.len(), '/')
+    let authority: view str = body[0u64..end]
+    if authority.is_empty() {
+        fail .ObjectStore { msg: "empty HTTP endpoint '$endpoint'" }
+    }
+    let colon = std.bytes.find_byte(authority, 0u64, authority.len(), ':')
+    if colon < authority.len() {
+        let h: view str = authority[0u64..colon]
+        let p_str: view str = authority[colon + 1u64..authority.len()]
+        let p = std.num.parse_u64(p_str) catch { _ => fail .ObjectStore { msg: "invalid port in '$endpoint'" } }
+        if p == 0u64 || p > 65_535u64 {
+            fail .ObjectStore { msg: "port out of range in '$endpoint'" }
+        }
+        return ParsedEndpoint { host: h.to_owned(), port: p.to_u16(), host_header: authority.to_owned() }
+    }
+    ParsedEndpoint { host: authority.to_owned(), port: 80u16, host_header: authority.to_owned() }
+}
+
+priv fn resolve_ipv4(host: str) -> std.sys.Ipv4Addr needs { std.sys.Dns } fails { LakehouseError } {
+    if (try std.sys.Ipv4Addr.parse(host)) is .Ok(ip) {
+        return ip
+    }
+    if host == "localhost" {
+        return std.sys.Ipv4Addr.LOCALHOST
+    }
+    let addrs = std.sys.Dns.resolve(host) catch {
+        e => fail .ObjectStore { msg: "DNS resolution failed for '$host': $e" }
+    }
+    for i in 0..addrs.len() {
+        if (try std.sys.Ipv4Addr.parse(addrs[i])) is .Ok(ip) {
+            return ip
+        }
+    }
+    fail .ObjectStore { msg: "no IPv4 address resolved for '$host'" }
+}
+
+priv struct HttpHeader {
+    name: str
+    value: str
+}
+
+priv struct HttpResponse {
+    status: u16
+    content_length: Option<u64>
+    body: Vec<u8>
+}
+
+priv fn ascii_lower_eq(a: [u8], lower_b: str) -> bool {
+    if a.len() != lower_b.len() { return false }
+    for i in 0..a.len() {
+        let c = a[i]
+        let lc = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lc != lower_b.byte(i) { return false }
+    }
+    true
+}
+
+priv fn parse_hex_u64(bs: [u8]) -> Option<u64> {
+    if bs.is_empty() { return .None }
+    let acc: u64 = 0u64
+    let digits: u64 = 0u64
+    for i in 0..bs.len() {
+        let c = bs[i]
+        if c == ';' || c == ' ' || c == '\t' { break }
+        let d: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a').to_u64() + 10u64
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A').to_u64() + 10u64
+        } else {
+            return .None
+        }
+        if acc > (std.u64.MAX >> 4u64) { return .None }
+        acc = (acc << 4u64) | d
+        digits += 1u64
+    }
+    if digits == 0u64 { .None } else { .Some(acc) }
+}
+
+priv fn decode_chunked_body(raw: [u8], max_bytes: u64) -> Vec<u8> fails { LakehouseError } {
+    let out = std.bytes.Bytes.with_capacity(std.num.min(raw.len(), max_bytes))
+    let pos: u64 = 0u64
+    while pos < raw.len() {
+        let cr = std.bytes.find_byte(raw, pos, raw.len(), '\r')
+        if cr + 1u64 >= raw.len() || raw[cr + 1u64] != '\n' {
+            fail .ObjectStore { msg: "malformed HTTP chunked encoding" }
+        }
+        let .Some(chunk_len) = parse_hex_u64(raw[pos..cr]) else {
+            fail .ObjectStore { msg: "invalid HTTP chunk size" }
+        }
+        pos = cr + 2u64
+        if chunk_len == 0u64 { break }
+        if out.len() + chunk_len > max_bytes {
+            fail .ObjectStore { msg: "HTTP chunked response exceeds max_bytes ($max_bytes)" }
+        }
+        if pos + chunk_len + 2u64 > raw.len() {
+            fail .ObjectStore { msg: "truncated HTTP chunked response" }
+        }
+        out.push_bytes(raw[pos..pos + chunk_len])
+        pos += chunk_len + 2u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn find_crlfcrlf(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    let limit = buf.len() - 3u64
+    for i in 0..limit {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn http_exchange(
+    endpoint: str,
+    method: str,
+    target_path_and_query: str,
+    headers: [HttpHeader],
+    body: [u8],
+    max_response_bytes: u64,
+    timeout_ms: u64,
+) -> HttpResponse needs { std.sys.Net, std.sys.Dns } fails { LakehouseError } {
+    let ep = parse_http_endpoint(endpoint)?
+    let ip = resolve_ipv4(ep.host)?
+    let addr = std.sys.SocketAddr.V4 { ip, port: ep.port }
+    let timeout_opt: Option<std.os.Timespec> = if timeout_ms > 0u64 {
+        .Some(std.os.Timespec {
+            sec: (timeout_ms / 1000u64).to_i64(),
+            nsec: ((timeout_ms % 1000u64) * 1_000_000u64).to_i64(),
+        })
+    } else {
+        .None
+    }
+    let fd = std.sys.Net.connect(addr, timeout_opt) catch {
+        e => fail .ObjectStore { msg: "connect to $endpoint failed: $e" }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    // Build HTTP/1.1 request
+    let req = std.bytes.Bytes.with_capacity(512u64 + body.len())
+    req.push_str(method)
+    req.push_byte(' ')
+    req.push_str(target_path_and_query)
+    req.push_str(" HTTP/1.1\r\n")
+    req.push_str("Host: ")
+    req.push_str(ep.host_header)
+    req.push_str("\r\nConnection: close\r\n")
+    if !body.is_empty() || method == "PUT" || method == "POST" {
+        req.push_str("Content-Length: ${body.len()}\r\n")
+    }
+    for i in 0..headers.len() {
+        req.push_str(headers[i].name)
+        req.push_str(": ")
+        req.push_str(headers[i].value)
+        req.push_str("\r\n")
+    }
+    req.push_str("\r\n")
+    if !body.is_empty() {
+        req.push_bytes(body)
+    }
+
+    std.sys.Net.send(fd, req.view_of()) catch {
+        e => fail .ObjectStore { msg: "HTTP send failed: $e" }
+    }
+
+    // Read response bounded strictly by `max_response_bytes + 65536` header allowance
+    let wire_cap = max_response_bytes + 65_536u64
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    while rx.len() < wire_cap {
+        let remain = wire_cap - rx.len()
+        let n = std.sys.Net.recv_upto(fd, mut rx, std.num.min(remain, 65_536u64)) catch {
+            e => fail .ObjectStore { msg: "HTTP recv failed: $e" }
+        }
+        if n == 0u64 { break }
+    }
+
+    let raw = rx.view_of()
+    let .Some(hdr_end) = find_crlfcrlf(raw) else {
+        fail .ObjectStore { msg: "malformed HTTP response (missing header terminator)" }
+    }
+
+    // Parse status line: `HTTP/1.1 200 OK`
+    let first_cr = std.bytes.find_byte(raw, 0u64, hdr_end, '\r')
+    let sp1 = std.bytes.find_byte(raw, 0u64, first_cr, ' ')
+    if sp1 + 4u64 > first_cr {
+        fail .ObjectStore { msg: "malformed HTTP status line" }
+    }
+    let code_str = std.text.from_utf8_slice(raw[sp1 + 1u64..sp1 + 4u64]) catch {
+        _ => fail .ObjectStore { msg: "invalid HTTP status code bytes" }
+    }
+    let status = (std.num.parse_u64(code_str) catch {
+        _ => fail .ObjectStore { msg: "invalid HTTP status code '$code_str'" }
+    }).to_u16()
+
+    // Parse response headers (`Content-Length` & `Transfer-Encoding`)
+    let content_length: Option<u64> = .None
+    let is_chunked = false
+    let pos = first_cr + 2u64
+    while pos < hdr_end {
+        let line_end = std.bytes.find_byte(raw, pos, hdr_end, '\r')
+        let colon = std.bytes.find_byte(raw, pos, line_end, ':')
+        if colon < line_end {
+            let hname = raw[pos..colon]
+            let vstart = colon + 1u64
+            while vstart < line_end && (raw[vstart] == ' ' || raw[vstart] == '\t') { vstart += 1u64 }
+            let hval = raw[vstart..line_end]
+            if ascii_lower_eq(hname, "content-length") {
+                if (try std.text.from_utf8_slice(hval)) is .Ok(vs) {
+                    let cl_opt: Option<u64> = try std.num.parse_u64(vs.trim())
+                    if cl_opt is .Some(cl) {
+                        content_length = .Some(cl)
+                    }
+                }
+            } else if ascii_lower_eq(hname, "transfer-encoding") {
+                if (try std.text.from_utf8_slice(hval)) is .Ok(vs) {
+                    if vs.contains("chunked") { is_chunked = true }
+                }
+            }
+        }
+        pos = line_end + 2u64
+    }
+
+    let body_raw = raw[hdr_end + 4u64..raw.len()]
+    let decoded_body: Vec<u8> = if method == "HEAD" {
+        []
+    } else if is_chunked {
+        decode_chunked_body(body_raw, max_response_bytes)?
+    } else {
+        if body_raw.len() > max_response_bytes {
+            fail .ObjectStore { msg: "HTTP response body (${body_raw.len()} B) exceeds cap ($max_response_bytes B)" }
+        }
+        body_raw.to_vec()
+    }
+
+    HttpResponse { status, content_length, body: move decoded_body }
+}
+
+// ============================================================================
+// Layer 3: AWS S3 & S3-Compatible (MinIO / R2 / LocalStack) Backend
+// ============================================================================
+
+/// Configuration for `ObjectStore.S3`.
+pub struct S3Config {
+    /// HTTP endpoint URL (e.g. `"http://127.0.0.1:9000"` for MinIO or local Envoy TLS proxy to `s3.<region>.amazonaws.com`).
+    pub endpoint: str
+    pub bucket: str
+    pub aws_region: str = "us-east-1"
+    pub access_key_id: str
+    pub secret_access_key: std.Redacted<str>
+    pub session_token: Option<std.Redacted<str>> = .None
+    /// When `true` (default), uses path-style `/<bucket>/<key>`; when `false`, uses virtual-hosted `/<key>`.
+    pub path_style: bool = true
+    pub timeout_ms: u64 = 15_000u64
+}
+
+priv fn s3_canonical_uri(cfg: S3Config, key: str) -> str {
+    let enc_key = percent_encode_uri(key, true)
+    if cfg.path_style {
+        "/${percent_encode_uri(cfg.bucket, false)}/${enc_key}"
+    } else {
+        "/${enc_key}"
+    }
+}
+
+priv fn s3_request(
+    cfg: S3Config,
+    method: str,
+    path: str,
+    payload: [u8],
+    if_none_match: str,
+    range_hdr: str,
+    max_resp_bytes: u64,
+) -> HttpResponse needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { LakehouseError } {
+    let ep = parse_http_endpoint(cfg.endpoint)?
+    let key = extract_object_key(path, cfg.bucket)?
+    let uri = s3_canonical_uri(cfg, key)
+    let amz_date = format_amz_date(std.sys.Clock.wall())
+    let sig = sign_aws_sigv4(
+        method,
+        uri,
+        "",
+        ep.host_header,
+        cfg.aws_region,
+        "s3",
+        cfg.access_key_id,
+        cfg.secret_access_key,
+        cfg.session_token,
+        amz_date,
+        payload,
+        if_none_match,
+        range_hdr,
+    )
+    let hdrs: Vec<HttpHeader> = [
+        HttpHeader { name: "x-amz-content-sha256", value: sig.payload_sha256 },
+        HttpHeader { name: "x-amz-date", value: sig.amz_date },
+        HttpHeader { name: "Authorization", value: sig.authorization },
+    ]
+    if !if_none_match.is_empty() {
+        hdrs.push(HttpHeader { name: "If-None-Match", value: if_none_match.clone() })
+    }
+    if !range_hdr.is_empty() {
+        hdrs.push(HttpHeader { name: "Range", value: range_hdr.clone() })
+    }
+    if cfg.session_token is .Some(st) {
+        hdrs.push(HttpHeader { name: "x-amz-security-token", value: std.Redacted.expose(st).to_owned() })
+    }
+    http_exchange(cfg.endpoint, method, uri, hdrs.view_of(), payload, max_resp_bytes, cfg.timeout_ms)?
+}
+
+/// Real AWS S3 / S3-compatible REST layer with AWS Signature Version 4 signing!
+pub layer ObjectStore.S3(cfg: S3Config): ObjectStore needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    fn put(path: str, data: [u8]) fails { LakehouseError } {
+        let resp = s3_request(cfg, "PUT", path, data, "", "", 65_536u64)?
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail .ObjectStore { msg: "S3 PUT '$path' failed with HTTP ${resp.status}" }
+        }
+    }
+
+    fn put_if_absent(path: str, data: [u8]) fails { LakehouseError } {
+        let resp = s3_request(cfg, "PUT", path, data, "*", "", 65_536u64)?
+        if resp.status == 412u16 || resp.status == 409u16 {
+            fail .Conflict { path: path.clone() }
+        }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail .ObjectStore { msg: "S3 conditional PUT '$path' failed with HTTP ${resp.status}" }
+        }
+    }
+
+    fn get(path: str, max_bytes: u64) -> Vec<u8> fails { LakehouseError } {
+        let resp = s3_request(cfg, "GET", path, [], "", "", max_bytes)?
+        if resp.status == 404u16 {
+            fail .NotFound { path: path.clone() }
+        }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail .ObjectStore { msg: "S3 GET '$path' failed with HTTP ${resp.status}" }
+        }
+        resp.body
+    }
+
+    fn get_range(path: str, offset: u64, len: u64) -> Vec<u8> fails { LakehouseError } {
+        if len == 0u64 { return [] }
+        let end = offset + len - 1u64
+        let range_hdr = "bytes=${offset}-${end}"
+        let resp = s3_request(cfg, "GET", path, [], "", range_hdr, len + 4096u64)?
+        if resp.status == 404u16 {
+            fail .NotFound { path: path.clone() }
+        }
+        if resp.status == 206u16 {
+            return resp.body
+        }
+        if resp.status == 200u16 {
+            if offset >= resp.body.len() { return [] }
+            let slice_end = std.num.min(offset + len, resp.body.len())
+            return resp.body.view_of()[offset..slice_end].to_vec()
+        }
+        fail .ObjectStore { msg: "S3 Range GET '$path' ($range_hdr) failed with HTTP ${resp.status}" }
+    }
+
+    fn head(path: str) -> Option<u64> fails { LakehouseError } {
+        let resp = s3_request(cfg, "HEAD", path, [], "", "", 4096u64)?
+        if resp.status == 404u16 { return .None }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail .ObjectStore { msg: "S3 HEAD '$path' failed with HTTP ${resp.status}" }
+        }
+        .Some(resp.content_length ?? 0u64)
+    }
+
+    fn delete(path: str) fails { LakehouseError } {
+        let resp = s3_request(cfg, "DELETE", path, [], "", "", 4096u64)?
+        if resp.status == 404u16 { return }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail .ObjectStore { msg: "S3 DELETE '$path' failed with HTTP ${resp.status}" }
+        }
+    }
+
+    fn ensure_prefix(_prefix: str) fails { LakehouseError } {}
+}
+
+// ============================================================================
+// Layer 4: Google Cloud Storage (GCS) JSON API Backend
+// ============================================================================
+
+/// Configuration for `ObjectStore.Gcs`.
+pub struct GcsConfig {
+    /// HTTP endpoint URL (e.g. `"http://127.0.0.1:4443"` for fake-gcs-server or local TLS proxy to `storage.googleapis.com`).
+    pub endpoint: str
+    pub bucket: str
+    /// Optional OAuth2 Bearer access token (stored in `std.Redacted<str>`).
+    pub bearer_token: Option<std.Redacted<str>> = .None
+    pub timeout_ms: u64 = 15_000u64
+}
+
+priv fn gcs_headers(cfg: GcsConfig, content_type: str) -> Vec<HttpHeader> {
+    let hdrs: Vec<HttpHeader> = []
+    if !content_type.is_empty() {
+        hdrs.push(HttpHeader { name: "Content-Type", value: content_type.clone() })
+    }
+    if cfg.bearer_token is .Some(tok) {
+        hdrs.push(HttpHeader { name: "Authorization", value: "Bearer ${std.Redacted.expose(tok)}" })
+    }
+    hdrs
+}
+
+/// Real Google Cloud Storage JSON API layer with `ifGenerationMatch=0` atomic commits!
+pub layer ObjectStore.Gcs(cfg: GcsConfig): ObjectStore needs { std.sys.Net, std.sys.Dns } {
+    fn put(path: str, data: [u8]) fails { LakehouseError } {
+        let key = extract_object_key(path, cfg.bucket)?
+        let enc_b = percent_encode_uri(cfg.bucket, false)
+        let enc_k = percent_encode_uri(key, false)
+        let target = "/upload/storage/v1/b/${enc_b}/o?uploadType=media&name=${enc_k}"
+        let hdrs = gcs_headers(cfg, "application/octet-stream")
+        let resp = http_exchange(cfg.endpoint, "POST", target, hdrs.view_of(), data, 65_536u64, cfg.timeout_ms)?
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail .ObjectStore { msg: "GCS upload '$path' failed with HTTP ${resp.status}" }
+        }
+    }
+
+    fn put_if_absent(path: str, data: [u8]) fails { LakehouseError } {
+        let key = extract_object_key(path, cfg.bucket)?
+        let enc_b = percent_encode_uri(cfg.bucket, false)
+        let enc_k = percent_encode_uri(key, false)
+        let target = "/upload/storage/v1/b/${enc_b}/o?uploadType=media&name=${enc_k}&ifGenerationMatch=0"
+        let hdrs = gcs_headers(cfg, "application/octet-stream")
+        let resp = http_exchange(cfg.endpoint, "POST", target, hdrs.view_of(), data, 65_536u64, cfg.timeout_ms)?
+        if resp.status == 412u16 || resp.status == 409u16 {
+            fail .Conflict { path: path.clone() }
+        }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail .ObjectStore { msg: "GCS conditional upload '$path' failed with HTTP ${resp.status}" }
+        }
+    }
+
+    fn get(path: str, max_bytes: u64) -> Vec<u8> fails { LakehouseError } {
+        let key = extract_object_key(path, cfg.bucket)?
+        let enc_b = percent_encode_uri(cfg.bucket, false)
+        let enc_k = percent_encode_uri(key, false)
+        let target = "/storage/v1/b/${enc_b}/o/${enc_k}?alt=media"
+        let hdrs = gcs_headers(cfg, "")
+        let resp = http_exchange(cfg.endpoint, "GET", target, hdrs.view_of(), [], max_bytes, cfg.timeout_ms)?
+        if resp.status == 404u16 {
+            fail .NotFound { path: path.clone() }
+        }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail .ObjectStore { msg: "GCS GET '$path' failed with HTTP ${resp.status}" }
+        }
+        resp.body
+    }
+
+    fn get_range(path: str, offset: u64, len: u64) -> Vec<u8> fails { LakehouseError } {
+        if len == 0u64 { return [] }
+        let key = extract_object_key(path, cfg.bucket)?
+        let enc_b = percent_encode_uri(cfg.bucket, false)
+        let enc_k = percent_encode_uri(key, false)
+        let target = "/storage/v1/b/${enc_b}/o/${enc_k}?alt=media"
+        let hdrs = gcs_headers(cfg, "")
+        let end = offset + len - 1u64
+        hdrs.push(HttpHeader { name: "Range", value: "bytes=${offset}-${end}" })
+        let resp = http_exchange(cfg.endpoint, "GET", target, hdrs.view_of(), [], len + 4096u64, cfg.timeout_ms)?
+        if resp.status == 404u16 {
+            fail .NotFound { path: path.clone() }
+        }
+        if resp.status == 206u16 {
+            return resp.body
+        }
+        if resp.status == 200u16 {
+            if offset >= resp.body.len() { return [] }
+            let slice_end = std.num.min(offset + len, resp.body.len())
+            return resp.body.view_of()[offset..slice_end].to_vec()
+        }
+        fail .ObjectStore { msg: "GCS Range GET '$path' failed with HTTP ${resp.status}" }
+    }
+
+    fn head(path: str) -> Option<u64> fails { LakehouseError } {
+        let key = extract_object_key(path, cfg.bucket)?
+        let enc_b = percent_encode_uri(cfg.bucket, false)
+        let enc_k = percent_encode_uri(key, false)
+        let target = "/storage/v1/b/${enc_b}/o/${enc_k}"
+        let hdrs = gcs_headers(cfg, "")
+        let resp = http_exchange(cfg.endpoint, "GET", target, hdrs.view_of(), [], 65_536u64, cfg.timeout_ms)?
+        if resp.status == 404u16 { return .None }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail .ObjectStore { msg: "GCS metadata GET '$path' failed with HTTP ${resp.status}" }
+        }
+        // Best-effort parse JSON `"size": "..."` or fall back to content-length
+        if (try std.text.from_utf8_slice(resp.body.view_of())) is .Ok(txt) {
+            if (try std.json.Cursor.new(txt).field("size")) is .Ok(cur) {
+                if (try cur.as_str()) is .Ok(sz_s) {
+                    let sz_opt: Option<u64> = try std.num.parse_u64(sz_s)
+                    if sz_opt is .Some(sz) { return .Some(sz) }
+                }
+            }
+        }
+        .Some(resp.content_length ?? resp.body.len())
+    }
+
+    fn delete(path: str) fails { LakehouseError } {
+        let key = extract_object_key(path, cfg.bucket)?
+        let enc_b = percent_encode_uri(cfg.bucket, false)
+        let enc_k = percent_encode_uri(key, false)
+        let target = "/storage/v1/b/${enc_b}/o/${enc_k}"
+        let hdrs = gcs_headers(cfg, "")
+        let resp = http_exchange(cfg.endpoint, "DELETE", target, hdrs.view_of(), [], 4096u64, cfg.timeout_ms)?
+        if resp.status == 404u16 { return }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail .ObjectStore { msg: "GCS DELETE '$path' failed with HTTP ${resp.status}" }
+        }
+    }
+
+    fn ensure_prefix(_prefix: str) fails { LakehouseError } {}
+}
+
+priv fn close_fs_fd_quiet(move fd: std.os.Fd) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.close(move fd)
+}
+
+// ============================================================================
+// Layer 5: Immutable Content-Addressed Range & Object Cache (`ObjectStore.Cached`)
+// ============================================================================
+
+/// Live observability metrics for `ObjectStore.Cached` (proves warm-cache vs cold Range-GET behavior!).
+@derive(Copy, Eq, Show)
+pub struct CacheStats {
+    pub range_hits: u64 = 0u64
+    pub range_misses: u64 = 0u64
+    pub full_hits: u64 = 0u64
+    pub full_misses: u64 = 0u64
+    pub bytes_from_cache: u64 = 0u64
+    pub bytes_from_store: u64 = 0u64
+    pub cached_entries: u64 = 0u64
+    pub cached_bytes: u64 = 0u64
+    pub evictions: u64 = 0u64
+}
+
+/// Backing state for `ObjectStore.Cached`, held inside `std.sync.Shared<std.sync.Mutex<BlockCache>>`
+/// so it is `Shareable + Portable` across parallel OLAP workers and composable layers!
+pub struct BlockCache {
+    pub max_bytes: u64
+    pub used_bytes: u64
+    priv entries: std.SecureMap<str, Vec<u8>>
+    priv order: Vec<str>
+    pub stats: CacheStats
+}
+
+pub fn BlockCache.new_shared(max_bytes: u64 = 67_108_864u64) -> std.sync.Shared<std.sync.Mutex<BlockCache>> {
+    std.sync.Shared.new_mutex(BlockCache {
+        max_bytes,
+        used_bytes: 0u64,
+        entries: std.SecureMap.with_key<str, Vec<u8>>(mongoblood.opstore.fresh_sip_key()),
+        order: [],
+        stats: CacheStats {},
+    })
+}
+
+pub fn BlockCache.stats_of(h: std.sync.Shared<std.sync.Mutex<BlockCache>>) -> CacheStats {
+    std.sync.Shared.with_mutex(h) { mut c => c.stats }
+}
+
+pub fn BlockCache.clear_of(h: std.sync.Shared<std.sync.Mutex<BlockCache>>) {
+    std.sync.Shared.with_mutex(h) { mut c =>
+        c.entries = std.SecureMap.with_key<str, Vec<u8>>(mongoblood.opstore.fresh_sip_key())
+        c.order.clear()
+        c.used_bytes = 0u64
+        c.stats.cached_entries = 0u64
+        c.stats.cached_bytes = 0u64
+    }
+}
+
+pub fn BlockCache.reset_stats_of(h: std.sync.Shared<std.sync.Mutex<BlockCache>>) {
+    std.sync.Shared.with_mutex(h) { mut c =>
+        let ce = c.stats.cached_entries
+        let cb = c.stats.cached_bytes
+        c.stats = CacheStats { cached_entries: ce, cached_bytes: cb }
+    }
+}
+
+priv fn is_immutable_object_path(path: str) -> bool {
+    path.ends_with(".f3b") || path.ends_with(".f3v") || path.ends_with(".parquet")
+        || path.ends_with(".bsonlog") || path.ends_with(".roar")
+        || path.ends_with("-m0.json") || path.ends_with(".metadata.json")
+}
+
+priv fn cache_insert_bounded(mut c: BlockCache, key: str, move val: Vec<u8>) {
+    let vlen = val.len()
+    if vlen > c.max_bytes { return }
+    if c.entries.contains_str(key) { return }
+    // Evict oldest FIFO entries until `used_bytes + vlen <= max_bytes`
+    let evict_idx: u64 = 0u64
+    while c.used_bytes + vlen > c.max_bytes && evict_idx < c.order.len() {
+        let old_k = c.order[evict_idx]
+        if c.entries.index_of_str_opt(old_k) is .Some(si) {
+            let old_len = c.entries.values_view()[si].len()
+            let _ = c.entries.remove(old_k)
+            c.used_bytes -= old_len
+            c.stats.evictions += 1u64
+        }
+        evict_idx += 1u64
+    }
+    if evict_idx > 0u64 {
+        let kept: Vec<str> = []
+        for i in evict_idx..c.order.len() { kept.push(c.order[i].clone()) }
+        c.order = move kept
+    }
+    c.entries.insert(key.clone(), move val)
+    c.order.push(key.clone())
+    c.used_bytes += vlen
+    c.stats.cached_entries = c.entries.len()
+    c.stats.cached_bytes = c.used_bytes
+}
+
+/// Transparent wrapping middleware layer that caches immutable byte ranges & immutable objects in RAM
+/// (modeling stateless compute-node NVMe/RAM read-through caching with zero stale invalidation!).
+/// Compose effortlessly: `provide { ObjectStore.S3(cfg), ObjectStore.Cached(cache) } { ... }`!
+pub layer ObjectStore.Cached(cache: std.sync.Shared<std.sync.Mutex<BlockCache>>): ObjectStore needs { ObjectStore } {
+    fn get_range(path: str, offset: u64, len: u64) -> Vec<u8> fails { LakehouseError } {
+        if len == 0u64 { return [] }
+        let ck = "${path}@${offset}+${len}"
+        let hit: Option<Vec<u8>> = std.sync.Shared.with_mutex(cache) { mut c =>
+            match c.entries.index_of_str_opt(ck) {
+                .Some(si) => {
+                    let bs = c.entries.values_view()[si].clone()
+                    c.stats.range_hits += 1u64
+                    c.stats.bytes_from_cache += bs.len()
+                    .Some(move bs)
+                }
+                .None => .None
+            }
+        }
+        if hit is .Some(bs) { return bs }
+
+        let fetched = ObjectStore.get_range(path, offset, len)?
+        std.sync.Shared.with_mutex(cache) { mut c =>
+            c.stats.range_misses += 1u64
+            c.stats.bytes_from_store += fetched.len()
+            if is_immutable_object_path(path) {
+                cache_insert_bounded(mut c, ck, fetched.clone())
+            }
+        }
+        fetched
+    }
+
+    fn get(path: str, max_bytes: u64) -> Vec<u8> fails { LakehouseError } {
+        if is_immutable_object_path(path) {
+            let ck = "${path}@FULL"
+            let hit: Option<Vec<u8>> = std.sync.Shared.with_mutex(cache) { mut c =>
+                match c.entries.index_of_str_opt(ck) {
+                    .Some(si) => {
+                        let bs = c.entries.values_view()[si].clone()
+                        c.stats.full_hits += 1u64
+                        c.stats.bytes_from_cache += bs.len()
+                        .Some(move bs)
+                    }
+                    .None => .None
+                }
+            }
+            if hit is .Some(bs) {
+                if bs.len() > max_bytes {
+                    fail .ObjectStore { msg: "cached object '$path' exceeds max_bytes ($max_bytes)" }
+                }
+                return bs
+            }
+            let fetched = ObjectStore.get(path, max_bytes)?
+            std.sync.Shared.with_mutex(cache) { mut c =>
+                c.stats.full_misses += 1u64
+                c.stats.bytes_from_store += fetched.len()
+                cache_insert_bounded(mut c, ck, fetched.clone())
+            }
+            return fetched
+        }
+        // Mutable pointer files (`version-hint.text`, `lease.json`, etc.) always bypass cache!
+        let fetched = ObjectStore.get(path, max_bytes)?
+        std.sync.Shared.with_mutex(cache) { mut c =>
+            c.stats.full_misses += 1u64
+            c.stats.bytes_from_store += fetched.len()
+        }
+        fetched
+    }
+
+    ..
+}

@@ -1,0 +1,489 @@
+/// Adversarial Security Test Suite for MongoBlood.
+///
+/// Explicitly exercises every code-level security hardening:
+/// 1. BSON 16 MiB size cap & nesting depth cap (`MAX_BSON_DOC_SIZE`, `MAX_BSON_DEPTH`)
+/// 2. `.f3v` CRC-32C corruption detection, allocation-bomb bounds checks, & structural invariant checks
+/// 3. Keyed `std.SecureMap` + OS CSPRNG (`Database.new_secure` / `OpStore.new_secure`)
+/// 4. MQL filter depth, pipeline stage count, regex length/compile validation, & `QueryLimits`
+/// 5. Apache Iceberg v2 path-traversal confinement (`confine_iceberg_path` + tampered manifests)
+/// 6. Wire Protocol (`OP_MSG`) CRC-32C verification, required flags, constant-time auth, brute-force cap,
+///    query limits, & live concurrent TCP server with socket read timeouts!
+namespace mongoblood.security
+
+priv fn finalize_f3v_with_crc(move out: std.bytes.Bytes) -> Vec<u8> {
+    let crc = std.hash.crc32c(out.view_of()[4u64..out.len()])
+    out.push_u32_le(crc)
+    out.push_bytes(mongoblood.columnar.F3V_MAGIC)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_len_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+test "Security [1]: BSON 16 MiB document cap and depth cap fail closed" {
+    // 1a. Crafted raw BSON claiming 16 MiB + 1 byte -> DocumentTooLarge (without allocating 16 MiB!)
+    let hdr = std.bytes.Bytes.with_capacity(8u64)
+    hdr.push_u32_le((mongoblood.bson.MAX_BSON_DOC_SIZE + 1u64).to_u32())
+    hdr.push_byte(0u8)
+    let dec_res = try mongoblood.bson.decode_doc(hdr.view_of())
+    assert dec_res is .Err(.DocumentTooLarge { .. })
+
+    // 1b. Deeply nested JSON (> MAX_BSON_DEPTH = 64) -> DepthLimit
+    let deep = std.bytes.Bytes.with_capacity(512u64)
+    for _ in 0..70u64 { deep.push_str(r#"{"a":"#) }
+    deep.push_byte('1')
+    for _ in 0..70u64 { deep.push_byte('}') }
+    let deep_res = try mongoblood.bson.json_to_bson(deep.view_of())
+    assert deep_res is .Err(.DepthLimit)
+
+    // 1c. OpStore rejects oversized raw BSON payload before inserting
+    let store = mongoblood.opstore.OpStore.new("sec")
+    let big_res = try store.insert_raw(hdr.view_of())
+    assert big_res is .Err(.InvalidDocument { .. }) || big_res is .Err(.DocumentTooLarge { .. })
+}
+
+test "Security [2a]: F3V CRC-32C detects 1-bit payload and footer corruption" {
+    let col = mongoblood.mql.Collection.new("events", "ts", 64u64)
+    for i in 0..100i64 {
+        let _ = col.insert_json("{\"_id\":$i,\"ts\":$i,\"region\":\"us-east\",\"price\":12.5}")?
+    }
+    let _ = col.compact(false)
+    let raw = col.segments[0u64].encode_f3v()
+
+    // Valid round-trip succeeds
+    let decoded = mongoblood.columnar.F3Segment.decode_f3v(raw.view_of())?
+    assert decoded.total_rows == 100u64
+
+    // Flip 1 bit in the middle of the payload -> ChecksumMismatch!
+    let tampered = raw.clone()
+    let mid = tampered.len() / 2u64
+    tampered[mid] = tampered[mid] ^ 0x01u8
+    let res_mid = try mongoblood.columnar.F3Segment.decode_f3v(tampered.view_of())
+    assert res_mid is .Err(.ChecksumMismatch { .. })
+
+    // Flip 1 bit in the CRC-32C footer itself -> ChecksumMismatch!
+    let bad_crc = raw.clone()
+    let crc_pos = bad_crc.len() - 6u64
+    bad_crc[crc_pos] = bad_crc[crc_pos] ^ 0x80u8
+    let res_crc = try mongoblood.columnar.F3Segment.decode_f3v(bad_crc.view_of())
+    assert res_crc is .Err(.ChecksumMismatch { .. })
+}
+
+test "Security [2b]: F3V rejects allocation bombs and invalid encoding invariants even with valid CRC" {
+    // Attack A: Tiny buffer claiming 50,000 schema columns (> MAX_F3V_SCHEMA_COLS = 4096) with valid CRC!
+    let bomb_schema = std.bytes.Bytes.new()
+    bomb_schema.push_bytes(mongoblood.columnar.F3V_MAGIC)
+    bomb_schema.push_u64_le(1u64) // segment_id
+    push_len_str(mut bomb_schema, "ts")
+    bomb_schema.push_u64_le(4096u64) // granule_rows
+    bomb_schema.push_u64_le(10u64) // total_rows
+    bomb_schema.push_u32_le(50_000u32) // schema_cols > MAX_F3V_SCHEMA_COLS
+    let bomb_a = finalize_f3v_with_crc(move bomb_schema)
+    let res_a = try mongoblood.columnar.F3Segment.decode_f3v(bomb_a.view_of())
+    assert res_a is .Err(.SizeLimit { .. })
+
+    // Attack B: Tiny buffer claiming 0xFFFF_FFFF granules with valid CRC -> zero OOM!
+    let bomb_gran = std.bytes.Bytes.new()
+    bomb_gran.push_bytes(mongoblood.columnar.F3V_MAGIC)
+    bomb_gran.push_u64_le(1u64)
+    push_len_str(mut bomb_gran, "ts")
+    bomb_gran.push_u64_le(4096u64)
+    bomb_gran.push_u64_le(10u64)
+    bomb_gran.push_u32_le(0u32) // 0 schema cols
+    bomb_gran.push_u32_le(0u32) // 0 sparse entries
+    bomb_gran.push_u32_le(0xFFFF_FFFFu32) // allocation bomb granules!
+    let bomb_b = finalize_f3v_with_crc(move bomb_gran)
+    let res_b = try mongoblood.columnar.F3Segment.decode_f3v(bomb_b.view_of())
+    assert res_b is .Err(.SizeLimit { .. }) || res_b is .Err(.Truncated { .. })
+
+    // Attack C: Valid schema + granule header, ALP column with out-of-range exp = 99 (> 18) -> InvalidData!
+    let bad_alp = std.bytes.Bytes.new()
+    bad_alp.push_bytes(mongoblood.columnar.F3V_MAGIC)
+    bad_alp.push_u64_le(1u64)
+    push_len_str(mut bad_alp, "p")
+    bad_alp.push_u64_le(4096u64)
+    bad_alp.push_u64_le(2u64)
+    // Schema: 1 F64 col "p"
+    bad_alp.push_u32_le(1u32)
+    push_len_str(mut bad_alp, "p")
+    bad_alp.push_byte(2u8) // ColType.F64
+    bad_alp.push_byte(0u8)
+    bad_alp.push_u32_le(1u32)
+    // Sparse index: 0 entries
+    bad_alp.push_u32_le(0u32)
+    // Granules: 1 granule
+    bad_alp.push_u32_le(1u32)
+    bad_alp.push_u64_le(2u64) // row_count
+    bad_alp.push_u32_le(0u32) // min_doc_id
+    bad_alp.push_u32_le(1u32) // max_doc_id
+    // doc_ids: Plain [0, 1]
+    bad_alp.push_byte(3u8)
+    bad_alp.push_u32_le(2u32)
+    bad_alp.push_u64_le(0u64)
+    bad_alp.push_u64_le(1u64)
+    // empty raw_bson_slab & offsets
+    bad_alp.push_u32_le(0u32)
+    bad_alp.push_u32_le(0u32)
+    // Zone map for col 0 (F64)
+    bad_alp.push_byte(2u8) // F64
+    bad_alp.push_u32_le(2u32)
+    bad_alp.push_u32_le(0u32)
+    bad_alp.push_u64_le(0u64); bad_alp.push_u64_le(0u64)
+    bad_alp.push_u64_le(0u64); bad_alp.push_u64_le(0u64)
+    bad_alp.push_u32_le(0u32); bad_alp.push_u32_le(0u32) // min/max str
+    bad_alp.push_byte(0u8); bad_alp.push_byte(0u8) // no bloom, no hll
+    bad_alp.push_byte(1u8) // all_valid = true
+    // EncodedF64.Alp with illegal exp = 99!
+    bad_alp.push_byte(1u8) // Alp tag
+    bad_alp.push_byte(99u8) // ILLEGAL exp (> 18)!
+    bad_alp.push_byte(0u8)  // fac
+    // BitPacked ints (tag=2, base=0, bw=0, count=2, storage=Const)
+    bad_alp.push_byte(2u8)
+    bad_alp.push_u64_le(0u64)
+    bad_alp.push_byte(0u8)
+    bad_alp.push_u64_le(2u64)
+    bad_alp.push_byte(0u8)
+    bad_alp.push_u32_le(0u32) // exc_pos
+    bad_alp.push_u32_le(0u32) // exc_val
+    let bomb_c = finalize_f3v_with_crc(move bad_alp)
+    let res_c = try mongoblood.columnar.F3Segment.decode_f3v(bomb_c.view_of())
+    assert res_c is .Err(.InvalidData { .. })
+}
+
+test "Security [3]: OS CSPRNG SecureMap Database works end-to-end across OLTP, compaction, $group, and $lookup" {
+    provide { std.sys.Host } {
+        let db = mongoblood.mql.Database.new_secure("sec_prod")
+        db.ensure_collection("orders", "ts")
+        db.ensure_collection("users", "_id")
+        if db.collections.index_of_str_opt("users") is .Some(uslot) {
+            db.collections.with_value_mut(uslot) { mut ucol =>
+                let _ = try ucol.insert_json(r#"{"_id":1,"name":"Alice"}"#)
+                let _ = try ucol.insert_json(r#"{"_id":2,"name":"Bob"}"#)
+            }
+        }
+        if db.collections.index_of_str_opt("orders") is .Some(oslot) {
+            db.collections.with_value_mut(oslot) { mut ocol =>
+                let _ = try ocol.create_index("idx_reg", "region", .Bitmap)
+                for i in 0..40i64 {
+                    let uid = (i % 2) + 1
+                    let reg = if i % 2 == 0 { "us" } else { "eu" }
+                    let _ = try ocol.insert_json("{\"_id\":$i,\"ts\":$i,\"uid\":$uid,\"region\":\"$reg\",\"amt\":10}")
+                }
+                let _ = ocol.compact(true)
+                let pipe = mongoblood.mql.parse_pipeline_json(
+                    r#"[{"$group":{"_id":"$region","total":{"$sum":"$amt"}}},{"$sort":{"_id":1}}]"#
+                ) catch { _ => [] }
+                let agg_res = try ocol.aggregate_with_explain(pipe.view_of(), .None)
+                assert agg_res is .Ok(_)
+                if agg_res is .Ok((rows, _)) {
+                    assert rows.len() == 2u64
+                    assert rows[0u64].get_cloned("total") == .Some(.Int64(200))
+                    assert rows[1u64].get_cloned("total") == .Some(.Int64(200))
+                }
+            }
+        }
+    }
+}
+
+test "Security [4]: MQL parser limits, regex validation/cache, and QueryLimits fail closed" {
+    // 4a. Deeply nested $not filter (35 levels: passes BSON depth 64, triggers MQL MAX_FILTER_DEPTH = 32!)
+    let deep_not = std.bytes.Bytes.with_capacity(512u64)
+    deep_not.push_str(r#"{"x":"#)
+    for _ in 0..35u64 { deep_not.push_str(r#"{"$not":"#) }
+    deep_not.push_str(r#"{"$eq":1}"#)
+    for _ in 0..35u64 { deep_not.push_byte('}') }
+    deep_not.push_byte('}')
+    let not_res = try mongoblood.mql.parse_filter_json(deep_not.view_of())
+    assert not_res is .Err(.ResourceLimit { .. })
+
+    // 4a2. Deeply nested $and filter (72 BSON levels) -> fails closed at BSON depth cap!
+    let deep_f = std.bytes.Bytes.with_capacity(512u64)
+    for _ in 0..36u64 { deep_f.push_str(r#"{"$and":["#) }
+    deep_f.push_str(r#"{"x":1}"#)
+    for _ in 0..36u64 { deep_f.push_str("]}") }
+    let f_res = try mongoblood.mql.parse_filter_json(deep_f.view_of())
+    assert f_res is .Err(_)
+
+    // 4b. Pipeline exceeding MAX_PIPELINE_STAGES (64) -> ResourceLimit
+    let many = std.bytes.Bytes.with_capacity(1024u64)
+    many.push_byte('[')
+    for i in 0..70u64 {
+        if i > 0u64 { many.push_byte(',') }
+        many.push_str(r#"{"$limit":10}"#)
+    }
+    many.push_byte(']')
+    let p_res = try mongoblood.mql.parse_pipeline_json(many.view_of())
+    assert p_res is .Err(.ResourceLimit { .. })
+
+    // 4c. Oversized $regex pattern (> 4096 bytes) -> ResourceLimit
+    let big_pat = std.bytes.Bytes.with_capacity(4200u64)
+    big_pat.push_str(r#"{"name":{"$regex":""#)
+    for _ in 0..4100u64 { big_pat.push_byte('a') }
+    big_pat.push_str(r#""}}"#)
+    let r_big = try mongoblood.mql.parse_filter_json(big_pat.view_of())
+    assert r_big is .Err(.ResourceLimit { .. })
+
+    // 4d. Malformed $regex rejected immediately at parse time!
+    let r_bad = try mongoblood.mql.parse_filter_json(r#"{"name":{"$regex":"[unclosed"}}"#)
+    assert r_bad is .Err(.Parse { .. })
+
+    // 4e. QueryLimits.max_groups enforced on BOTH vectorized F3V and post-scan $group!
+    let col = mongoblood.mql.Collection.new("metrics", "_id", 32u64)
+    for i in 0..20i64 {
+        let g = i % 5
+        let _ = col.insert_json("{\"_id\":$i,\"grp\":\"g$g\",\"tags\":[1,2,3,4],\"v\":10}")?
+    }
+    let _ = col.compact(true)
+    let pipe_grp = mongoblood.mql.parse_pipeline_json(r#"[{"$group":{"_id":"$grp","s":{"$sum":"$v"}}}]"#)?
+    let tight_grp = mongoblood.mql.QueryLimits { max_groups: 2u64 }
+    let g_res = try col.aggregate_with_explain(pipe_grp.view_of(), .None, tight_grp)
+    assert g_res is .Err(.ResourceLimit { .. })
+
+    // 4f. QueryLimits.max_output_docs enforced on $unwind explosion!
+    let pipe_unw = mongoblood.mql.parse_pipeline_json(r#"[{"$unwind":"$tags"}]"#)?
+    let tight_out = mongoblood.mql.QueryLimits { max_output_docs: 10u64 }
+    let u_res = try col.aggregate_with_explain(pipe_unw.view_of(), .None, tight_out)
+    assert u_res is .Err(.ResourceLimit { .. })
+
+    // 4g. QueryLimits.max_lookup_rows enforced on $lookup hash-join!
+    let db = mongoblood.mql.Database.new("lkp")
+    db.ensure_collection("left", "_id")
+    db.ensure_collection("right", "_id")
+    if db.collections.index_of_str_opt("right") is .Some(rslot) {
+        db.collections.with_value_mut(rslot) { mut rcol =>
+            for i in 0..10i64 { let _ = try rcol.insert_json("{\"_id\":$i,\"k\":$i}") }
+        }
+    }
+    let lcol = mongoblood.mql.Collection.new("left", "_id", 16u64)
+    let _ = lcol.insert_json(r#"{"_id":1,"k":1}"#)?
+    let pipe_lkp = mongoblood.mql.parse_pipeline_json(
+        r#"[{"$lookup":{"from":"right","localField":"k","foreignField":"k","as":"matches"}}]"#
+    )?
+    let tight_lkp = mongoblood.mql.QueryLimits { max_lookup_rows: 3u64 }
+    let l_res = try lcol.aggregate_with_explain(pipe_lkp.view_of(), .Some(db), tight_lkp)
+    assert l_res is .Err(.ResourceLimit { .. })
+}
+
+test "Security [5]: Iceberg v2 blocks path traversal in metadata and manifests" {
+    // 5a. Direct confinement checks
+    let ok_p = mongoblood.lakehouse.confine_iceberg_path("/lake/events", "/lake/events/data/seg-1.f3v")?
+    assert ok_p == "/lake/events/data/seg-1.f3v"
+
+    assert (try mongoblood.lakehouse.confine_iceberg_path("/lake/events", "/lake/events/../secret/key")) is .Err(_)
+    assert (try mongoblood.lakehouse.confine_iceberg_path("/lake/events", "/etc/passwd")) is .Err(_)
+    assert (try mongoblood.lakehouse.confine_iceberg_path("/lake/events", "/lake/events_evil/pwn.parquet")) is .Err(_)
+    assert (try mongoblood.lakehouse.confine_iceberg_path("/lake/events", "/lake/events")) is .Err(_)
+    assert (try mongoblood.lakehouse.confine_iceberg_path("/lake/events", "")) is .Err(_)
+    assert (try mongoblood.lakehouse.confine_iceberg_path("/lake/events", "../../etc/shadow")) is .Err(_)
+
+    // 5b. End-to-end tampered Iceberg metadata pointing manifest_path outside root_dir -> rejected on open()!
+    provide { std.sys.MemFs } {
+        let col = mongoblood.mql.Collection.new("ev", "ts", 16u64)
+        let _ = col.insert_json(r#"{"_id":1,"ts":100,"v":42}"#)?
+        let _ = col.compact(false)
+        let tbl = mongoblood.lakehouse.IcebergTable.create("/lake/ev", "u1", col.segments[0u64].schema.view_of(), "ts", .None)?
+        let sid = tbl.commit_segment(col.segments[0u64], "F3V", "", "", 1700000000000u64)?
+        let man_path = "/lake/ev/metadata/snap-${sid}-m0.json"
+
+        // Tamper v2.metadata.json (the committed snapshot version) so manifest_path points to /etc/passwd!
+        let meta_path = "/lake/ev/metadata/v2.metadata.json"
+        let orig = std.sys.Fs.read_text(meta_path)?
+        let evil_meta = std.text.replace(orig, man_path, "/etc/passwd")
+        assert evil_meta != orig
+        std.sys.Fs.write_atomic(meta_path, evil_meta)?
+
+        let open_res = try mongoblood.lakehouse.IcebergTable.open("/lake/ev")
+        assert open_res is .Err(.Iceberg { .. })
+
+        // Restore valid metadata, then tamper manifest data file_path to sibling-prefix escape!
+        std.sys.Fs.write_atomic(meta_path, orig)?
+        let orig_man = std.sys.Fs.read_text(man_path)?
+        let evil_man = std.text.replace(orig_man, "/lake/ev/data/", "/lake/ev_evil/data/")
+        assert evil_man != orig_man
+        std.sys.Fs.write_atomic(man_path, evil_man)?
+
+        let tbl2 = mongoblood.lakehouse.IcebergTable.open("/lake/ev")?
+        let plan_res = try tbl2.plan_files([], .None)
+        assert plan_res is .Err(.Iceberg { .. })
+    }
+}
+
+test "Security [6]: OP_MSG CRC-32C verification, required flag rejection, constant-time auth, and wire QueryLimits" {
+    let db = mongoblood.mql.Database.new("wire_sec")
+    let cfg = mongoblood.wire.ServerConfig {
+        query_limits: mongoblood.mql.QueryLimits { max_groups: 2u64 },
+        auth_token: .Some(std.Redacted.new("s3cr3t-blood-token!")),
+    }
+    let conn = mongoblood.wire.ConnState.for_config(cfg)
+    assert !conn.authenticated
+
+    // 6a. Pre-auth `hello` with CRC-32C enabled succeeds AND replies with valid CRC-32C!
+    let hello_doc = mongoblood.bson.Document.new()
+    hello_doc.push("hello", .Int32(1i32))
+    let hello_crc = mongoblood.wire.encode_op_msg(1i32, 0i32, hello_doc, "", [], true)
+    let hello_reply_raw = mongoblood.wire.handle_frame_secure(mut db, hello_crc, 10i32, cfg, mut conn)?
+    let hello_reply = mongoblood.wire.parse_request(hello_reply_raw)?
+    assert (hello_reply.flag_bits & mongoblood.wire.FLAG_CHECKSUM_PRESENT) != 0u32
+    assert hello_reply.body.get_cloned("authRequired") == .Some(.Bool(true))
+    assert hello_reply.body.get_cloned("ok") == .Some(.Double(1.0))
+
+    // 6b. Flip 1 bit in CRC-protected OP_MSG frame -> ChecksumMismatch!
+    let bad_crc = hello_crc.clone()
+    bad_crc[22u64] = bad_crc[22u64] ^ 0x04u8
+    let crc_res = try mongoblood.wire.handle_frame_secure(mut db, bad_crc, 11i32, cfg, mut conn)
+    assert crc_res is .Err(.ChecksumMismatch { .. })
+
+    // 6c. Unknown required OP_MSG flag bit (0x0000_0008) -> InvalidHeader!
+    let bad_flag = mongoblood.wire.encode_op_msg(2i32, 0i32, hello_doc)
+    bad_flag[16u64] = 0x08u8
+    let flag_res = try mongoblood.wire.parse_request(bad_flag)
+    assert flag_res is .Err(.InvalidHeader { .. })
+
+    // 6d. Unauthenticated data command (`listCollections` / `insert`) -> Unauthorized (code 13)!
+    let lc_doc = mongoblood.bson.Document.new()
+    lc_doc.push("listCollections", .Int32(1i32))
+    let lc_reply = mongoblood.wire.parse_request(
+        mongoblood.wire.handle_frame_secure(mut db, mongoblood.wire.encode_op_msg(3i32, 0i32, lc_doc), 12i32, cfg, mut conn)?
+    )?
+    assert lc_reply.body.get_cloned("ok") == .Some(.Double(0.0))
+    assert lc_reply.body.get_cloned("code") == .Some(.Int32(13i32))
+
+    // 6e. Wrong auth token -> code 18 and increments auth_failures!
+    let bad_auth = mongoblood.bson.Document.new()
+    bad_auth.push("authenticate", .Int32(1i32))
+    bad_auth.push("token", .Str("wrong-token"))
+    let ba_reply = mongoblood.wire.parse_request(
+        mongoblood.wire.handle_frame_secure(mut db, mongoblood.wire.encode_op_msg(4i32, 0i32, bad_auth), 13i32, cfg, mut conn)?
+    )?
+    assert ba_reply.body.get_cloned("ok") == .Some(.Double(0.0))
+    assert ba_reply.body.get_cloned("code") == .Some(.Int32(18i32))
+    assert !conn.authenticated
+    assert conn.auth_failures == 1u64
+
+    // 6f. Correct auth token via constant-time `std.Redacted.eq_str` -> authenticated!
+    let good_auth = mongoblood.bson.Document.new()
+    good_auth.push("authenticate", .Int32(1i32))
+    good_auth.push("token", .Str("s3cr3t-blood-token!"))
+    let ga_reply = mongoblood.wire.parse_request(
+        mongoblood.wire.handle_frame_secure(mut db, mongoblood.wire.encode_op_msg(5i32, 0i32, good_auth), 14i32, cfg, mut conn)?
+    )?
+    assert ga_reply.body.get_cloned("ok") == .Some(.Double(1.0))
+    assert conn.authenticated
+    assert conn.auth_failures == 0u64
+
+    // 6g. Authenticated insert succeeds, and wire `aggregate` enforces `cfg.query_limits.max_groups = 2`!
+    let ins_cmd = mongoblood.bson.Document.new()
+    ins_cmd.push("insert", .Str("items"))
+    let docs: Vec<Vec<u8>> = [
+        mongoblood.bson.json_to_bson(r#"{"_id":1,"k":"a","v":1}"#)?,
+        mongoblood.bson.json_to_bson(r#"{"_id":2,"k":"b","v":2}"#)?,
+        mongoblood.bson.json_to_bson(r#"{"_id":3,"k":"c","v":3}"#)?,
+    ]
+    let ins_rep = mongoblood.wire.parse_request(
+        mongoblood.wire.handle_frame_secure(
+            mut db,
+            mongoblood.wire.encode_op_msg(6i32, 0i32, ins_cmd, "documents", docs.view_of(), true),
+            15i32,
+            cfg,
+            mut conn,
+        )?
+    )?
+    assert ins_rep.body.get_cloned("n") == .Some(.Int64(3))
+
+    let agg_doc = mongoblood.bson.decode_doc(mongoblood.bson.json_to_bson(
+        r#"{"aggregate":"items","pipeline":[{"$group":{"_id":"$k","s":{"$sum":"$v"}}}]}"#
+    )?)?
+    let agg_rep = mongoblood.wire.parse_request(
+        mongoblood.wire.handle_frame_secure(mut db, mongoblood.wire.encode_op_msg(7i32, 0i32, agg_doc), 16i32, cfg, mut conn)?
+    )?
+    assert agg_rep.body.get_cloned("ok") == .Some(.Double(0.0))
+    assert agg_rep.body.get_cloned("code") == .Some(.Int32(2i32))
+}
+
+test "Security [7]: Live concurrent TCP OP_MSG server serves parallel authenticated clients without blocking" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = mongoblood.mql.Database.new_secure("live_tcp")
+        let shared_db = std.sync.Shared.new_mutex(move db)
+        defer std.sync.Shared.release_mutex(move shared_db)
+
+        let cfg = mongoblood.wire.ServerConfig {
+            read_timeout_ns: 2_000_000_000u64, // 2s timeout
+            auth_token: .Some(std.Redacted.new("tcp-secret")),
+        }
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let srv_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port }
+
+        let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(4u64)
+        defer std.sync.Channel.close_drain(move ch) { move fd => std.sys.Net.close_quiet(move fd) }
+
+        scope {
+            // 2 server worker tasks handling connections concurrently
+            let w1 = fork {
+                let sdb = shared_db.share()
+                defer std.sync.Shared.release_mutex(move sdb)
+                if (try ch.recv()) is .Ok(cfd) {
+                    mongoblood.wire.handle_connection_shared(sdb, move cfd, cfg)
+                }
+            }
+            defer std.tasks.Task.cancel(move w1)
+            let w2 = fork {
+                let sdb = shared_db.share()
+                defer std.sync.Shared.release_mutex(move sdb)
+                if (try ch.recv()) is .Ok(cfd) {
+                    mongoblood.wire.handle_connection_shared(sdb, move cfd, cfg)
+                }
+            }
+            defer std.tasks.Task.cancel(move w2)
+            // Accept 2 clients in background
+            let acc = fork {
+                for _ in 0..2u64 {
+                    if (try std.sys.Net.accept(listener)) is .Ok(cfd) {
+                        match ch.send(move cfd) {
+                            .Ok(_) => {}
+                            .Err(.Closed { item }) | .Err(.Full { item }) => std.sys.Net.close_quiet(move item)
+                        }
+                    }
+                }
+            }
+            defer std.tasks.Task.cancel(move acc)
+
+            // Client 1 connects and STALLS (sends nothing yet — simulating a slow client!)
+            let slow_client = std.sys.Net.connect(srv_addr, .None)?
+            defer std.sys.Net.close_quiet(move slow_client)
+
+            // Client 2 connects WHILE Client 1 is idle, authenticates with CRC-32C, and pings!
+            let fast_client = std.sys.Net.connect(srv_addr, .None)?
+            defer std.sys.Net.close_quiet(move fast_client)
+
+            let auth_doc = mongoblood.bson.Document.new()
+            auth_doc.push("authenticate", .Int32(1i32))
+            auth_doc.push("token", .Str("tcp-secret"))
+            let auth_frame = mongoblood.wire.encode_op_msg(1i32, 0i32, auth_doc, "", [], true)
+            std.sys.Net.send(fast_client, auth_frame)?
+
+            let rx = std.bytes.Bytes.with_capacity(4096u64)
+            while rx.len() < 16u64 {
+                let n = std.sys.Net.recv_upto(fast_client, mut rx, 4096u64)?
+                assert n > 0u64
+            }
+            let rhdr = mongoblood.wire.parse_header(rx.view_of())?
+            while rx.len() < rhdr.message_len.to_u64() {
+                let _ = std.sys.Net.recv_upto(fast_client, mut rx, 4096u64)?
+            }
+            let rep = mongoblood.wire.parse_request(rx.view_of()[0..rhdr.message_len.to_u64()])?
+            assert rep.body.get_cloned("ok") == .Some(.Double(1.0))
+
+            // Close both clients so workers finish cleanly without waiting for full 2s timeout
+            let _ = try std.sys.Net.shutdown_write(fast_client)
+            let _ = try std.sys.Net.shutdown_write(slow_client)
+            std.sync.Channel.close(ch)
+        }
+    }
+}

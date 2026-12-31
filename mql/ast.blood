@@ -1,0 +1,748 @@
+/// MongoDB Query Language (MQL) & Aggregation Pipeline AST, Parser (JSON/BSON),
+/// and Zero-Copy Raw BSON Predicate Evaluator for MongoBlood.
+namespace mongoblood.mql
+
+/// Defensive parser ceilings (prevent nesting, regex, and pipeline DoS).
+pub const MAX_FILTER_DEPTH: u64 = 32u64
+pub const MAX_PIPELINE_STAGES: u64 = 64u64
+pub const MAX_REGEX_PATTERN_LEN: u64 = 4_096u64
+
+@derive(Eq, Show)
+pub enum MqlError {
+    Parse { msg: str }
+    UnsupportedOperator { op: str }
+    InvalidPipeline { msg: str }
+    CollectionNotFound { name: str }
+    ResourceLimit { msg: str }
+    Execution { msg: str }
+}
+
+/// MQL Filter Expression AST.
+@derive(Eq, Show)
+pub enum Filter {
+    All
+    Cmp { field: str, op: mongoblood.columnar.CmpOp, value: mongoblood.bson.Value }
+    In { field: str, values: Vec<mongoblood.bson.Value>, negate: bool }
+    Exists { field: str, exists: bool }
+    Regex { field: str, pattern: str, case_insensitive: bool }
+    And(Vec<Filter>)
+    Or(Vec<Filter>)
+    Not(Box<Filter>)
+}
+
+/// Scalar expression used in `$project` / `$addFields`.
+@derive(Eq, Show)
+pub enum Expr {
+    FieldRef(str)
+    Literal(mongoblood.bson.Value)
+    Add(Vec<Expr>)
+    Sub(Box<Expr>, Box<Expr>)
+    Mul(Vec<Expr>)
+    Div(Box<Expr>, Box<Expr>)
+}
+
+@derive(Eq, Show)
+pub struct ProjectField {
+    pub out_name: str
+    pub expr: Expr
+    pub include: bool = true
+}
+
+@derive(Eq, Show)
+pub enum GroupKey {
+    Null
+    Field(str)
+    Compound(Vec<(str, str)>)
+}
+
+@derive(Eq, Show)
+pub enum AccOp {
+    Count
+    Sum(str)
+    Avg(str)
+    Min(str)
+    Max(str)
+    First(str)
+    Last(str)
+    /// Approximate distinct count via `sketch.HyperLogLog`!
+    ApproxCountDistinct(str)
+    /// Approximate quantile/percentile via `sketch.Kll`!
+    Percentile { field: str, q: f64 }
+}
+
+@derive(Eq, Show)
+pub struct AccSpec {
+    pub out_name: str
+    pub op: AccOp
+}
+
+@derive(Eq, Show)
+pub struct SortKey {
+    pub field: str
+    pub ascending: bool
+}
+
+/// MongoDB Aggregation Pipeline Stage.
+@derive(Eq, Show)
+pub enum Stage {
+    Match(Filter)
+    Project { fields: Vec<ProjectField>, exclude_id: bool }
+    AddFields(Vec<ProjectField>)
+    Group { key: GroupKey, accs: Vec<AccSpec> }
+    Sort(Vec<SortKey>)
+    Limit(u64)
+    Skip(u64)
+    Unwind(str)
+    Lookup { from: str, local_field: str, foreign_field: str, as_field: str }
+    CountStage(str)
+}
+
+// ============================================================================
+// MQL Filter & Pipeline Parsers (from BSON `Document` or JSON text)
+// ============================================================================
+
+/// Parse an MQL filter from a JSON object string (e.g. `{"region":"us-east","amount":{"$gte":100}}`).
+pub fn parse_filter_json(json: [u8]) -> Filter fails { MqlError } {
+    let raw = mongoblood.bson.json_to_bson(json) catch { e => fail .Parse { msg: "$e" } }
+    let doc = mongoblood.bson.decode_doc(raw) catch { e => fail .Parse { msg: "$e" } }
+    parse_filter_doc(doc)?
+}
+
+/// Parse an MQL filter from a decoded BSON `Document` with depth cap (`MAX_FILTER_DEPTH`).
+pub fn parse_filter_doc(doc: mongoblood.bson.Document) -> Filter fails { MqlError } {
+    parse_filter_doc_depth(doc, 0u64)?
+}
+
+priv fn parse_filter_doc_depth(doc: mongoblood.bson.Document, depth: u64) -> Filter fails { MqlError } {
+    if depth > MAX_FILTER_DEPTH { fail .ResourceLimit { msg: "filter nesting depth exceeds $MAX_FILTER_DEPTH" } }
+    if doc.fields.is_empty() { return .All }
+    let clauses: Vec<Filter> = []
+    for i in 0..doc.fields.len() {
+        let key = doc.fields[i].key
+        let val = doc.fields[i].value
+        if key == r"$and" {
+            let .Array(items) = val else { fail .Parse { msg: r"$and requires array" } }
+            let sub: Vec<Filter> = []
+            for j in 0..items.len() {
+                let .Doc(sd) = items[j] else { fail .Parse { msg: r"$and element must be object" } }
+                sub.push(parse_filter_doc_depth(sd, depth + 1u64)?)
+            }
+            clauses.push(.And(move sub))
+        } else if key == r"$or" {
+            let .Array(items) = val else { fail .Parse { msg: r"$or requires array" } }
+            let sub: Vec<Filter> = []
+            for j in 0..items.len() {
+                let .Doc(sd) = items[j] else { fail .Parse { msg: r"$or element must be object" } }
+                sub.push(parse_filter_doc_depth(sd, depth + 1u64)?)
+            }
+            clauses.push(.Or(move sub))
+        } else if key == r"$nor" {
+            let .Array(items) = val else { fail .Parse { msg: r"$nor requires array" } }
+            let sub: Vec<Filter> = []
+            for j in 0..items.len() {
+                let .Doc(sd) = items[j] else { fail .Parse { msg: r"$nor element must be object" } }
+                sub.push(parse_filter_doc_depth(sd, depth + 1u64)?)
+            }
+            clauses.push(.Not(Box.new(.Or(move sub))))
+        } else {
+            // Field predicate: either scalar shorthand `{ field: val }` or operator doc `{ field: { $gte: 10, $lt: 20 } }`
+            match val {
+                .Doc(op_doc) => {
+                    if !op_doc.fields.is_empty() && op_doc.fields[0u64].key.starts_with(r"$") {
+                        parse_field_ops(key, op_doc, mut clauses, depth + 1u64)?
+                    } else {
+                        clauses.push(.Cmp { field: key.clone(), op: .Eq, value: val.clone() })
+                    }
+                }
+                _ => {
+                    clauses.push(.Cmp { field: key.clone(), op: .Eq, value: val.clone() })
+                }
+            }
+        }
+    }
+    if clauses.len() == 1u64 {
+        let .Some(only) = (try clauses.pop()).ok() else { return .All }
+        only
+    } else {
+        .And(move clauses)
+    }
+}
+
+priv fn parse_field_ops(
+    field: str,
+    op_doc: mongoblood.bson.Document,
+    mut out: Vec<Filter>,
+    depth: u64,
+) fails { MqlError } {
+    if depth > MAX_FILTER_DEPTH {
+        fail .ResourceLimit { msg: "filter operator nesting depth exceeds $MAX_FILTER_DEPTH" }
+    }
+    // Check if `$options` accompanies `$regex`
+    let regex_ci = match op_doc.get_cloned(r"$options") {
+        .Some(.Str(opts)) => opts.contains("i")
+        _ => false
+    }
+    for i in 0..op_doc.fields.len() {
+        let op = op_doc.fields[i].key
+        let v = op_doc.fields[i].value
+        if op == r"$options" { continue }
+        if op == r"$eq" {
+            out.push(.Cmp { field: field.clone(), op: .Eq, value: v.clone() })
+        } else if op == r"$ne" {
+            out.push(.Cmp { field: field.clone(), op: .Ne, value: v.clone() })
+        } else if op == r"$gt" {
+            out.push(.Cmp { field: field.clone(), op: .Gt, value: v.clone() })
+        } else if op == r"$gte" {
+            out.push(.Cmp { field: field.clone(), op: .Ge, value: v.clone() })
+        } else if op == r"$lt" {
+            out.push(.Cmp { field: field.clone(), op: .Lt, value: v.clone() })
+        } else if op == r"$lte" {
+            out.push(.Cmp { field: field.clone(), op: .Le, value: v.clone() })
+        } else if op == r"$in" {
+            let .Array(xs) = v else { fail .Parse { msg: r"$in requires array" } }
+            out.push(.In { field: field.clone(), values: xs.clone(), negate: false })
+        } else if op == r"$nin" {
+            let .Array(xs) = v else { fail .Parse { msg: r"$nin requires array" } }
+            out.push(.In { field: field.clone(), values: xs.clone(), negate: true })
+        } else if op == r"$exists" {
+            let .Bool(b) = v else { fail .Parse { msg: r"$exists requires boolean" } }
+            out.push(.Exists { field: field.clone(), exists: b })
+        } else if op == r"$regex" {
+            let .Str(pat) = v else { fail .Parse { msg: r"$regex requires string" } }
+            if pat.len() > MAX_REGEX_PATTERN_LEN {
+                fail .ResourceLimit { msg: "regex pattern exceeds $MAX_REGEX_PATTERN_LEN bytes" }
+            }
+            // Validate regex compilation fail-closed at parse time!
+            let full_pat = if regex_ci { "(?i)$pat" } else { pat.clone() }
+            let _ = regex.Matcher.compile(full_pat, regex.CompileOptions {}) catch {
+                _ => fail .Parse { msg: "invalid regex pattern" }
+            }
+            out.push(.Regex { field: field.clone(), pattern: pat.clone(), case_insensitive: regex_ci })
+        } else if op == r"$not" {
+            let .Doc(inner) = v else { fail .Parse { msg: r"$not requires operator object" } }
+            let sub: Vec<Filter> = []
+            parse_field_ops(field, inner, mut sub, depth + 1u64)?
+            let inner_f: Filter = if sub.len() == 1u64 {
+                (try sub.pop()).ok() ?? .All
+            } else {
+                .And(move sub)
+            }
+            out.push(.Not(Box.new(move inner_f)))
+        } else {
+            fail .UnsupportedOperator { op: op.clone() }
+        }
+    }
+}
+
+/// Strip leading `$` from an MQL field reference string (e.g. `"$amount"` -> `"amount"`).
+pub fn strip_dollar(s: str) -> str {
+    if s.starts_with(r"$") {
+        let rest: view str = s[1u64..s.len()]
+        rest.to_owned()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn parse_expr(v: mongoblood.bson.Value) -> Expr fails { MqlError } {
+    match v {
+        .Str(s) => {
+            if s.starts_with(r"$") {
+                .FieldRef(strip_dollar(s))
+            } else {
+                .Literal(.Str(s.clone()))
+            }
+        }
+        .Doc(d) => {
+            if d.fields.len() == 1u64 {
+                let op = d.fields[0u64].key
+                let arg = d.fields[0u64].value
+                if op == r"$add" {
+                    let .Array(xs) = arg else { fail .Parse { msg: r"$add requires array" } }
+                    let es: Vec<Expr> = []
+                    for i in 0..xs.len() { es.push(parse_expr(xs[i])?) }
+                    return .Add(move es)
+                } else if op == r"$mul" || op == r"$multiply" {
+                    let .Array(xs) = arg else { fail .Parse { msg: r"$multiply requires array" } }
+                    let es: Vec<Expr> = []
+                    for i in 0..xs.len() { es.push(parse_expr(xs[i])?) }
+                    return .Mul(move es)
+                } else if op == r"$sub" || op == r"$subtract" {
+                    let .Array(xs) = arg else { fail .Parse { msg: r"$subtract requires 2-element array" } }
+                    if xs.len() != 2u64 { fail .Parse { msg: r"$subtract requires 2 operands" } }
+                    return .Sub(Box.new(parse_expr(xs[0u64])?), Box.new(parse_expr(xs[1u64])?))
+                } else if op == r"$div" || op == r"$divide" {
+                    let .Array(xs) = arg else { fail .Parse { msg: r"$divide requires 2-element array" } }
+                    if xs.len() != 2u64 { fail .Parse { msg: r"$divide requires 2 operands" } }
+                    return .Div(Box.new(parse_expr(xs[0u64])?), Box.new(parse_expr(xs[1u64])?))
+                }
+            }
+            .Literal(v.clone())
+        }
+        _ => .Literal(v.clone())
+    }
+}
+
+/// Parse an aggregation pipeline from a JSON array string (e.g. `[{"$match":...},{"$group":...}]`).
+pub fn parse_pipeline_json(json: [u8]) -> Vec<Stage> fails { MqlError } {
+    // Wrap array in `{"p": <json>}` to reuse streaming JSON->BSON parser cleanly
+    let wrapped = std.bytes.Bytes.with_capacity(json.len() + 8u64)
+    wrapped.push_str(r#"{"p":"#)
+    wrapped.push_bytes(json)
+    wrapped.push_byte('}')
+    let raw = mongoblood.bson.json_to_bson(wrapped.view_of()) catch { e => fail .Parse { msg: "$e" } }
+    let doc = mongoblood.bson.decode_doc(raw) catch { e => fail .Parse { msg: "$e" } }
+    let .Some(.Array(items)) = doc.get_cloned("p") else {
+        fail .InvalidPipeline { msg: "pipeline must be a JSON array" }
+    }
+    parse_pipeline_values(items.view_of())?
+}
+
+/// Parse an aggregation pipeline from a BSON `Value.Array` slice with stage-count cap.
+pub fn parse_pipeline_values(items: [mongoblood.bson.Value]) -> Vec<Stage> fails { MqlError } {
+    if items.len() > MAX_PIPELINE_STAGES {
+        fail .ResourceLimit { msg: "pipeline stage count ${items.len()} exceeds $MAX_PIPELINE_STAGES" }
+    }
+    let stages: Vec<Stage> = Vec.with_capacity<Stage>(items.len())
+    for i in 0..items.len() {
+        let .Doc(st_doc) = items[i] else {
+            fail .InvalidPipeline { msg: "pipeline stage must be an object" }
+        }
+        if st_doc.fields.len() != 1u64 {
+            fail .InvalidPipeline { msg: "pipeline stage must have exactly one operator key" }
+        }
+        let op = st_doc.fields[0u64].key
+        let arg = st_doc.fields[0u64].value
+
+        if op == r"$match" {
+            let .Doc(fd) = arg else { fail .InvalidPipeline { msg: r"$match requires object" } }
+            stages.push(.Match(parse_filter_doc(fd)?))
+        } else if op == r"$project" {
+            let .Doc(pd) = arg else { fail .InvalidPipeline { msg: r"$project requires object" } }
+            let fields: Vec<ProjectField> = []
+            let exclude_id = false
+            for j in 0..pd.fields.len() {
+                let fk = pd.fields[j].key
+                let fv = pd.fields[j].value
+                if fk == "_id" && (fv == .Int64(0) || fv == .Int32(0) || fv == .Bool(false)) {
+                    exclude_id = true
+                    continue
+                }
+                if fv == .Int64(1) || fv == .Int32(1) || fv == .Bool(true) {
+                    fields.push(ProjectField { out_name: fk.clone(), expr: .FieldRef(fk.clone()), include: true })
+                } else if fv == .Int64(0) || fv == .Int32(0) || fv == .Bool(false) {
+                    fields.push(ProjectField { out_name: fk.clone(), expr: .FieldRef(fk.clone()), include: false })
+                } else {
+                    fields.push(ProjectField { out_name: fk.clone(), expr: parse_expr(fv)?, include: true })
+                }
+            }
+            stages.push(.Project { fields: move fields, exclude_id })
+        } else if op == r"$addFields" || op == r"$set" {
+            let .Doc(pd) = arg else { fail .InvalidPipeline { msg: r"$addFields requires object" } }
+            let fields: Vec<ProjectField> = []
+            for j in 0..pd.fields.len() {
+                fields.push(ProjectField {
+                    out_name: pd.fields[j].key.clone(),
+                    expr: parse_expr(pd.fields[j].value)?,
+                    include: true,
+                })
+            }
+            stages.push(.AddFields(move fields))
+        } else if op == r"$group" {
+            let .Doc(gd) = arg else { fail .InvalidPipeline { msg: r"$group requires object" } }
+            let key: GroupKey = .Null
+            let accs: Vec<AccSpec> = []
+            for j in 0..gd.fields.len() {
+                let fk = gd.fields[j].key
+                let fv = gd.fields[j].value
+                if fk == "_id" {
+                    key = match fv {
+                        .Null => .Null
+                        .Str(s) => .Field(strip_dollar(s))
+                        .Doc(kd) => {
+                            let pairs: Vec<(str, str)> = []
+                            for k in 0..kd.fields.len() {
+                                let src = match kd.fields[k].value {
+                                    .Str(s) => strip_dollar(s)
+                                    _ => kd.fields[k].key.clone()
+                                }
+                                pairs.push((kd.fields[k].key.clone(), move src))
+                            }
+                            .Compound(move pairs)
+                        }
+                        _ => fail .InvalidPipeline { msg: r"unsupported $group _id expression" }
+                    }
+                } else {
+                    let .Doc(ad) = fv else { fail .InvalidPipeline { msg: r"$group accumulator must be object" } }
+                    if ad.fields.len() != 1u64 { fail .InvalidPipeline { msg: "accumulator must have 1 op" } }
+                    let aop = ad.fields[0u64].key
+                    let aval = ad.fields[0u64].value
+                    let parsed_op: AccOp = if aop == r"$count" {
+                        .Count
+                    } else if aop == r"$sum" {
+                        match aval {
+                            .Int64(1) | .Int32(1) => .Count
+                            .Str(s) => .Sum(strip_dollar(s))
+                            _ => fail .InvalidPipeline { msg: r"$sum expects 1 or field ref" }
+                        }
+                    } else if aop == r"$avg" {
+                        let .Str(s) = aval else { fail .InvalidPipeline { msg: r"$avg expects field ref" } }
+                        .Avg(strip_dollar(s))
+                    } else if aop == r"$min" {
+                        let .Str(s) = aval else { fail .InvalidPipeline { msg: r"$min expects field ref" } }
+                        .Min(strip_dollar(s))
+                    } else if aop == r"$max" {
+                        let .Str(s) = aval else { fail .InvalidPipeline { msg: r"$max expects field ref" } }
+                        .Max(strip_dollar(s))
+                    } else if aop == r"$first" {
+                        let .Str(s) = aval else { fail .InvalidPipeline { msg: r"$first expects field ref" } }
+                        .First(strip_dollar(s))
+                    } else if aop == r"$last" {
+                        let .Str(s) = aval else { fail .InvalidPipeline { msg: r"$last expects field ref" } }
+                        .Last(strip_dollar(s))
+                    } else if aop == r"$approxCountDistinct" {
+                        let .Str(s) = aval else { fail .InvalidPipeline { msg: r"$approxCountDistinct expects field ref" } }
+                        .ApproxCountDistinct(strip_dollar(s))
+                    } else if aop == r"$percentile" {
+                        let .Doc(pd) = aval else { fail .InvalidPipeline { msg: r"$percentile expects {input, p}" } }
+                        let f_in = match pd.get_cloned("input") {
+                            .Some(.Str(s)) => strip_dollar(s)
+                            _ => fail .InvalidPipeline { msg: r"$percentile missing input" }
+                        }
+                        let q = match pd.get_cloned("p") {
+                            .Some(v) => v.as_f64() ?? 0.95
+                            .None => 0.95
+                        }
+                        .Percentile { field: f_in, q }
+                    } else {
+                        fail .UnsupportedOperator { op: aop.clone() }
+                    }
+                    accs.push(AccSpec { out_name: fk.clone(), op: move parsed_op })
+                }
+            }
+            stages.push(.Group { key: move key, accs: move accs })
+        } else if op == r"$sort" {
+            let .Doc(sd) = arg else { fail .InvalidPipeline { msg: r"$sort requires object" } }
+            let keys: Vec<SortKey> = []
+            for j in 0..sd.fields.len() {
+                let dir = sd.fields[j].value.as_i64() ?? 1
+                keys.push(SortKey { field: sd.fields[j].key.clone(), ascending: dir >= 0 })
+            }
+            stages.push(.Sort(move keys))
+        } else if op == r"$limit" {
+            let .Some(n) = arg.as_i64() else { fail .InvalidPipeline { msg: r"$limit requires integer" } }
+            stages.push(.Limit(if n < 0 { 0u64 } else { n.to_u64() }))
+        } else if op == r"$skip" {
+            let .Some(n) = arg.as_i64() else { fail .InvalidPipeline { msg: r"$skip requires integer" } }
+            stages.push(.Skip(if n < 0 { 0u64 } else { n.to_u64() }))
+        } else if op == r"$unwind" {
+            let .Str(s) = arg else { fail .InvalidPipeline { msg: r"$unwind requires field ref string" } }
+            stages.push(.Unwind(strip_dollar(s)))
+        } else if op == r"$count" {
+            let .Str(s) = arg else { fail .InvalidPipeline { msg: r"$count requires output field name" } }
+            stages.push(.CountStage(s.clone()))
+        } else if op == r"$lookup" {
+            let .Doc(ld) = arg else { fail .InvalidPipeline { msg: r"$lookup requires object" } }
+            let from_c = match ld.get_cloned("from") { .Some(.Str(s)) => s, _ => fail .InvalidPipeline { msg: r"$lookup missing from" } }
+            let lf = match ld.get_cloned("localField") { .Some(.Str(s)) => s, _ => fail .InvalidPipeline { msg: r"$lookup missing localField" } }
+            let ff = match ld.get_cloned("foreignField") { .Some(.Str(s)) => s, _ => fail .InvalidPipeline { msg: r"$lookup missing foreignField" } }
+            let af = match ld.get_cloned("as") { .Some(.Str(s)) => s, _ => fail .InvalidPipeline { msg: r"$lookup missing as" } }
+            stages.push(.Lookup { from: from_c, local_field: lf, foreign_field: ff, as_field: af })
+        } else {
+            fail .UnsupportedOperator { op: op.clone() }
+        }
+    }
+    stages
+}
+
+// ============================================================================
+// Zero-Copy Raw BSON Filter Evaluator (ZERO DOM deserialization!)
+// ============================================================================
+
+/// Pre-compiled regex cache so raw BSON operational scans compile each `$regex` pattern ONCE
+/// per query instead of per document!
+pub struct RegexCache {
+    pub compiled: std.SecureMap<str, regex.Matcher>
+}
+
+pub fn RegexCache.from_filter(f: Filter, key: std.crypto.SipKey) -> RegexCache {
+    let cache = std.SecureMap.with_key<str, regex.Matcher>(key)
+    collect_filter_regexes(f, mut cache)
+    RegexCache { compiled: move cache }
+}
+
+priv fn regex_cache_key(pattern: str, case_insensitive: bool) -> str {
+    if case_insensitive { "(?i)$pattern" } else { pattern.clone() }
+}
+
+priv fn collect_filter_regexes(f: Filter, mut cache: std.SecureMap<str, regex.Matcher>) {
+    match f {
+        .And(cs) | .Or(cs) => {
+            for i in 0..cs.len() { collect_filter_regexes(cs[i], mut cache) }
+        }
+        .Not(inner) => collect_filter_regexes(inner.view(), mut cache)
+        .Regex { pattern, case_insensitive, .. } => {
+            let ck = regex_cache_key(pattern, case_insensitive)
+            if !cache.contains_str(ck) {
+                if (try regex.Matcher.compile(ck, regex.CompileOptions {})) is .Ok(m) {
+                    cache.insert(move ck, move m)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Evaluate an MQL `Filter` against raw BSON bytes using pre-compiled `RegexCache`.
+pub fn eval_filter_raw_bson_cached(f: Filter, raw: [u8], cache: RegexCache) -> bool {
+    match f {
+        .All => true
+        .And(cs) => {
+            for i in 0..cs.len() {
+                if !eval_filter_raw_bson_cached(cs[i], raw, cache) { return false }
+            }
+            true
+        }
+        .Or(cs) => {
+            for i in 0..cs.len() {
+                if eval_filter_raw_bson_cached(cs[i], raw, cache) { return true }
+            }
+            false
+        }
+        .Not(inner) => !eval_filter_raw_bson_cached(inner.view(), raw, cache)
+        .Regex { field, pattern, case_insensitive } => {
+            let .Some(sb) = mongoblood.bson.get_str_bytes_path(raw, field) else { return false }
+            let ck = regex_cache_key(pattern, case_insensitive)
+            match cache.compiled.index_of_str_opt(ck) {
+                .Some(slot) => cache.compiled.values_view()[slot].find_bytes_at(sb, 0u64) is .Some(_)
+                .None => eval_regex_bytes(sb, pattern, case_insensitive)
+            }
+        }
+        _ => eval_filter_raw_bson(f, raw)
+    }
+}
+
+/// Evaluate an MQL `Filter` directly against raw BSON bytes (`[u8]`) without decoding the document!
+pub fn eval_filter_raw_bson(f: Filter, raw: [u8]) -> bool {
+    match f {
+        .All => true
+        .And(cs) => {
+            for i in 0..cs.len() {
+                if !eval_filter_raw_bson(cs[i], raw) { return false }
+            }
+            true
+        }
+        .Or(cs) => {
+            for i in 0..cs.len() {
+                if eval_filter_raw_bson(cs[i], raw) { return true }
+            }
+            false
+        }
+        .Not(inner) => !eval_filter_raw_bson(inner.view(), raw)
+        .Exists { field, exists } => {
+            let present = mongoblood.bson.find_path_raw(raw, field) is .Some(_)
+            present == exists
+        }
+        .Cmp { field, op, value } => {
+            let .Some(rf) = mongoblood.bson.find_path_raw(raw, field) else {
+                return match value {
+                    .Null => op is .Eq
+                    _ => op is .Ne
+                }
+            }
+            eval_raw_field_cmp(raw, rf, op, value)
+        }
+        .In { field, values, negate } => {
+            let .Some(rf) = mongoblood.bson.find_path_raw(raw, field) else {
+                let has_null = false
+                for i in 0..values.len() {
+                    if values[i] is .Null { has_null = true; break }
+                }
+                return if negate { !has_null } else { has_null }
+            }
+            let hit = false
+            for i in 0..values.len() {
+                if eval_raw_field_cmp(raw, rf, .Eq, values[i]) { hit = true; break }
+            }
+            if negate { !hit } else { hit }
+        }
+        .Regex { field, pattern, case_insensitive } => {
+            let .Some(sb) = mongoblood.bson.get_str_bytes_path(raw, field) else { return false }
+            eval_regex_bytes(sb, pattern, case_insensitive)
+        }
+    }
+}
+
+/// Evaluate an MQL `Filter` against an owned `bson.Document`.
+pub fn eval_filter_doc(f: Filter, doc: mongoblood.bson.Document) -> bool {
+    match f {
+        .All => true
+        .And(cs) => {
+            for i in 0..cs.len() {
+                if !eval_filter_doc(cs[i], doc) { return false }
+            }
+            true
+        }
+        .Or(cs) => {
+            for i in 0..cs.len() {
+                if eval_filter_doc(cs[i], doc) { return true }
+            }
+            false
+        }
+        .Not(inner) => !eval_filter_doc(inner.view(), doc)
+        .Exists { field, exists } => (doc.get_path_cloned(field) is .Some(_)) == exists
+        .Cmp { field, op, value } => {
+            let .Some(v) = doc.get_path_cloned(field) else {
+                return match value { .Null => op is .Eq, _ => op is .Ne }
+            }
+            eval_value_cmp(v, op, value)
+        }
+        .In { field, values, negate } => {
+            let v = doc.get_path_cloned(field) ?? .Null
+            let hit = false
+            for i in 0..values.len() {
+                if mongoblood.bson.value_eq(v, values[i]) { hit = true; break }
+            }
+            if negate { !hit } else { hit }
+        }
+        .Regex { field, pattern, case_insensitive } => {
+            let .Some(.Str(s)) = doc.get_path_cloned(field) else { return false }
+            eval_regex_bytes(s, pattern, case_insensitive)
+        }
+    }
+}
+
+@inline(always)
+pub fn eval_value_cmp(a: mongoblood.bson.Value, op: mongoblood.columnar.CmpOp, b: mongoblood.bson.Value) -> bool {
+    let c = mongoblood.bson.cmp_value(a, b)
+    match op {
+        .Eq => c == .Equal
+        .Ne => c != .Equal
+        .Lt => c == .Less
+        .Le => c != .Greater
+        .Gt => c == .Greater
+        .Ge => c != .Less
+    }
+}
+
+/// Zero-copy raw BSON scalar comparison (no heap allocations for Int32/Int64/Double/Str/Bool/Null!).
+@inline(always)
+priv fn eval_raw_field_cmp(
+    buf: [u8],
+    rf: mongoblood.bson.RawField,
+    op: mongoblood.columnar.CmpOp,
+    target: mongoblood.bson.Value,
+) -> bool {
+    match target {
+        .Int64(t) => {
+            if rf.tag == mongoblood.bson.TAG_INT64 || rf.tag == mongoblood.bson.TAG_DATETIME {
+                return mongoblood.columnar.eval_cmp_i64(std.bytes.load_i64_le(buf, rf.val_start), op, t)
+            }
+            if rf.tag == mongoblood.bson.TAG_INT32 {
+                return mongoblood.columnar.eval_cmp_i64(std.bytes.load_i32_le(buf, rf.val_start).to_i64(), op, t)
+            }
+            if rf.tag == mongoblood.bson.TAG_DOUBLE {
+                let x = std.f64.from_bits(std.bytes.load_u64_le(buf, rf.val_start))
+                return mongoblood.columnar.eval_cmp_f64(x, op, t.to_f64())
+            }
+            op is .Ne
+        }
+        .Int32(t) => eval_raw_field_cmp(buf, rf, op, .Int64(t.to_i64()))
+        .Double(t) => {
+            if mongoblood.bson.read_f64_raw(buf, rf) is .Some(x) {
+                return mongoblood.columnar.eval_cmp_f64(x, op, t)
+            }
+            op is .Ne
+        }
+        .Str(t) => {
+            if rf.tag != mongoblood.bson.TAG_STRING { return op is .Ne }
+            let sb = buf[rf.val_start + 4u64..rf.val_end - 1u64]
+            let c = std.bytes.cmp(sb, t)
+            match op {
+                .Eq => c == .Equal
+                .Ne => c != .Equal
+                .Lt => c == .Less
+                .Le => c != .Greater
+                .Gt => c == .Greater
+                .Ge => c != .Less
+            }
+        }
+        .Bool(t) => {
+            if rf.tag != mongoblood.bson.TAG_BOOL { return op is .Ne }
+            let v = buf[rf.val_start] != 0u8
+            let c = v.cmp(t)
+            match op {
+                .Eq => c == .Equal
+                .Ne => c != .Equal
+                .Lt => c == .Less
+                .Le => c != .Greater
+                .Gt => c == .Greater
+                .Ge => c != .Less
+            }
+        }
+        .Null => {
+            let is_n = rf.tag == mongoblood.bson.TAG_NULL
+            match op { .Eq => is_n, .Ne => !is_n, _ => false }
+        }
+        _ => {
+            let dv = mongoblood.bson.decode_value_raw(buf, rf) catch { _ => return false }
+            eval_value_cmp(dv, op, target)
+        }
+    }
+}
+
+pub fn eval_regex_bytes(haystack: [u8], pattern: str, case_insensitive: bool) -> bool {
+    let full_pat = if case_insensitive { "(?i)$pattern" } else { pattern.clone() }
+    let opts = regex.CompileOptions {}
+    let m = regex.Matcher.compile(full_pat, opts) catch { _ => return false }
+    m.find_bytes_at(haystack, 0u64) is .Some(_)
+}
+
+/// Evaluate a scalar `Expr` against a decoded BSON `Document`.
+pub fn eval_expr_doc(expr: Expr, doc: mongoblood.bson.Document) -> mongoblood.bson.Value {
+    match expr {
+        .FieldRef(path) => doc.get_path_cloned(path) ?? .Null
+        .Literal(v) => v.clone()
+        .Add(es) => {
+            let acc: f64 = 0.0
+            let all_int = true
+            let iacc: i64 = 0
+            for i in 0..es.len() {
+                let v = eval_expr_doc(es[i], doc)
+                match v {
+                    .Int64(n) => { iacc += n; acc = acc + n.to_f64() }
+                    .Int32(n) => { iacc += n.to_i64(); acc = acc + n.to_f64() }
+                    .Double(x) => { all_int = false; acc = acc + x }
+                    _ => {}
+                }
+            }
+            if all_int { .Int64(iacc) } else { .Double(acc) }
+        }
+        .Mul(es) => {
+            let acc: f64 = 1.0
+            let all_int = true
+            let iacc: i64 = 1
+            for i in 0..es.len() {
+                let v = eval_expr_doc(es[i], doc)
+                match v {
+                    .Int64(n) => { iacc *= n; acc = acc * n.to_f64() }
+                    .Int32(n) => { iacc *= n.to_i64(); acc = acc * n.to_f64() }
+                    .Double(x) => { all_int = false; acc = acc * x }
+                    _ => {}
+                }
+            }
+            if all_int { .Int64(iacc) } else { .Double(acc) }
+        }
+        .Sub(a, b) => {
+            let va = eval_expr_doc(a.view(), doc)
+            let vb = eval_expr_doc(b.view(), doc)
+            if va is .Int64(x) && vb is .Int64(y) { return .Int64(x - y) }
+            .Double((va.as_f64() ?? 0.0) - (vb.as_f64() ?? 0.0))
+        }
+        .Div(a, b) => {
+            let va = eval_expr_doc(a.view(), doc).as_f64() ?? 0.0
+            let vb = eval_expr_doc(b.view(), doc).as_f64() ?? 0.0
+            if vb == 0.0 { .Null } else { .Double(va / vb) }
+        }
+    }
+}

@@ -1,0 +1,76 @@
+namespace mongoblood.lakehouse
+
+test "export F3Segment to Apache Parquet and run pushdown filter-sum with row-group pruning" {
+    let store = mongoblood.opstore.OpStore.new("sales")
+    for i in 0..600i64 {
+        let ts = 1000 + i
+        let reg = if i < 200 { "us-east" } else if i < 400 { "eu-west" } else { "ap-south" }
+        let amt = (i % 100) + 1
+        let _ = store.insert_json("{\"_id\":$i,\"ts\":$ts,\"region\":\"$reg\",\"amount\":$amt,\"paid\":true}")?
+    }
+    // Build 3 sorted granules of 200 rows each -> exports to 3 Parquet row groups!
+    let seg = mongoblood.columnar.build_segment_from_opstore(store, 0u32, 600u32, 1u64, "ts", .None, 200u64, true)
+    let pq_bytes = export_f3_to_parquet(seg, .Snappy, true)?
+    assert pq_bytes.len() > 100u64
+
+    // Pushdown query: ts >= 1450 (only exists in row group 2 -> 2 of 3 row groups pruned!)
+    let preds: Vec<NamedParquetPred> = [
+        NamedParquetPred { col_name: "ts", op: .Ge, value: .Int { v: 1450 } },
+    ]
+    let sum_cols: Vec<str> = ["amount"]
+    let res = query_parquet_filter_sum(pq_bytes, preds.view_of(), sum_cols.view_of())?
+    assert res.total_row_groups == 3u64
+    assert res.pruned_row_groups == 2u64
+    assert res.matched_rows == 150u64
+    // i in 450..600: i%100+1 => (51..100) [sum=3775] + (1..100) [sum=5050] = 8825
+    assert res.sums_i64[0u64] == 8825
+}
+
+test "Iceberg v2 ACID snapshot commits, Time Travel, partition & bounds pruning across Parquet and F3V" {
+    provide { std.sys.MemFs } {
+        let store1 = mongoblood.opstore.OpStore.new("events_p1")
+        for i in 0..200i64 {
+            let ts = 1000 + i
+            let _ = store1.insert_json("{\"_id\":$i,\"ts\":$ts,\"region\":\"us-east\",\"amount\":10}")?
+        }
+        let seg1 = mongoblood.columnar.build_segment_from_opstore(store1, 0u32, 200u32, 1u64, "ts", .None, 100u64, false)
+
+        let store2 = mongoblood.opstore.OpStore.new("events_p2")
+        for i in 200..400i64 {
+            let ts = 5000 + i
+            let _ = store2.insert_json("{\"_id\":$i,\"ts\":$ts,\"region\":\"eu-west\",\"amount\":25}")?
+        }
+        let seg2 = mongoblood.columnar.build_segment_from_opstore(store2, 0u32, 200u32, 2u64, "ts", .None, 100u64, false)
+
+        let tbl = IcebergTable.create("/lake/events", "uuid-events-001", seg1.schema.view_of(), "ts", .Some("region"))?
+        // Snapshot 1: Parquet file for us-east (ts 1000..1199)
+        let s1 = tbl.commit_segment(seg1, "PARQUET", "region", "us-east", 1700000001000u64)?
+        // Snapshot 2: F3V native segment for eu-west (ts 5200..5399)
+        let s2 = tbl.commit_segment(seg2, "F3V", "region", "eu-west", 1700000002000u64)?
+
+        // Reopen from metadata/version-hint.text to verify durable persistence!
+        let reopened = IcebergTable.open("/lake/events")?
+        assert reopened.metadata.current_snapshot_id == s2
+        assert reopened.metadata.snapshots.len() == 2u64
+
+        // Partition pruning: region == "eu-west" -> skips us-east file!
+        let p_reg: Vec<IcebergPred> = [IcebergPred { col_name: "region", op: .Eq, value: .Str("eu-west") }]
+        let plan_reg = reopened.plan_files(p_reg.view_of())?
+        assert plan_reg.total_files == 2u64
+        assert plan_reg.pruned_by_partition == 1u64
+        assert plan_reg.matched_files.len() == 1u64
+        assert plan_reg.matched_files[0u64].file_format == "F3V"
+
+        // Column bounds pruning: ts >= 5000 -> skips seg1 (max 1199)!
+        let p_ts: Vec<IcebergPred> = [IcebergPred { col_name: "ts", op: .Ge, value: .I64(5000) }]
+        let plan_ts = reopened.plan_files(p_ts.view_of())?
+        assert plan_ts.pruned_by_bounds == 1u64
+        assert plan_ts.matched_rows == 200u64
+
+        // Time Travel back to Snapshot 1 -> sees only 200 rows from seg1!
+        let plan_tt = reopened.plan_files([], .Some(s1))?
+        assert plan_tt.total_files == 1u64
+        assert plan_tt.total_rows == 200u64
+        assert plan_tt.matched_files[0u64].file_format == "PARQUET"
+    }
+}

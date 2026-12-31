@@ -1,0 +1,2110 @@
+/// MongoBlood-Zero: Disaggregated Compute & Storage Zero-Copy MongoDB HTAP Engine.
+///
+/// ALL durable state lives in `ObjectStore` (S3 / GCS / LocalFs / Memory) with ZERO duplication:
+/// - **Manifest Catalog (`metadata/v<N>.zero.json`)**: CAS-committed via `ObjectStore.put_if_absent`
+///   with segment-level Iceberg bounds and per-segment Roaring Deletion Vector pointers.
+/// - **`ZeroWriter` (Stateless OLTP Shard Writer)**:
+///   * Group-commits batches of `insert`/`replace`/`delete` into ONE L0 `.bsonlog` PUT via CAS fencing
+///   * Recovers RPO=0 state instantly on restart by replaying L0 WAL tail from S3/GCS
+///   * Executes sub-ms `_id` point lookups via L0 MemTable -> 1% Bloom -> ONE 4 KiB Zstd Range GET!
+/// - **`compact_zero_table` (Stateless Compactor)**:
+///   * Pulls uncompacted L0 WAL from S3/GCS, coalesces updates/deletes, writes tiny Roaring Deletion
+///     Vectors for older segments (zero rewrite amplification!), builds one new `.f3b` hybrid object,
+///     and publishes the next manifest version atomically via CAS!
+/// - **`ZeroReader` (Elastic Stateless OLAP Pool)**:
+///   * Reads the exact same S3/GCS objects zero-copy with segment bounds pruning -> Firebolt sparse
+///     pruning -> Zone Map/Bloom pruning -> **projected column-chunk Range GETs** -> SIMD Compute-on-Encoded!
+namespace mongoblood.zero
+
+// ============================================================================
+// Object-Storage-Native CAS Manifest Catalog
+// ============================================================================
+
+/// Manifest entry for one immutable `.f3b` hybrid segment on S3/GCS.
+@derive(Eq, Show, std.Json)
+pub struct ZeroSegmentEntry {
+    pub segment_id: u64
+    pub f3b_path: str
+    pub file_size: u64
+    pub row_count: u64
+    /// Optional confined path to this segment's Iceberg v3 portable Roaring Deletion Vector (`.roar`).
+    pub dv_path: str = ""
+    pub deleted_rows: u64 = 0u64
+    pub column_bounds: Vec<mongoblood.lakehouse.FileColBounds>
+}
+
+/// Atomic CAS-versioned catalog snapshot stored at `<root>/metadata/v<version>.zero.json`.
+@derive(Eq, Show, std.Json)
+pub struct ZeroManifest {
+    pub format_version: u32 = 1u32
+    pub table_name: str
+    pub root_uri: str
+    pub sort_key: str
+    pub granule_rows: u64
+    pub version: u64
+    pub epoch: u64
+    pub last_compacted_wal_seq: u64
+    pub next_segment_id: u64
+    pub total_compacted_rows: u64
+    pub segments: Vec<ZeroSegmentEntry>
+}
+
+/// Telemetry returned by `compact_zero_table`.
+@derive(Copy, Eq, Show)
+pub struct ZeroCompactReport {
+    pub new_version: u64 = 0u64
+    pub wal_batches_compacted: u64 = 0u64
+    pub rows_written: u64 = 0u64
+    pub f3b_bytes: u64 = 0u64
+    pub dvs_updated: u64 = 0u64
+    pub rows_tombstoned: u64 = 0u64
+}
+
+/// Detailed Range-GET & Pruning telemetry returned by `ZeroReader.aggregate`.
+@derive(Copy, Eq, Show)
+pub struct ZeroQueryReport {
+    pub segments_total: u64 = 0u64
+    pub segments_pruned_bounds: u64 = 0u64
+    pub granules_total: u64 = 0u64
+    pub granules_pruned_sparse: u64 = 0u64
+    pub granules_pruned_zonemap: u64 = 0u64
+    pub granules_pruned_bloom: u64 = 0u64
+    pub granules_scanned: u64 = 0u64
+    pub cols_total: u64 = 0u64
+    pub cols_projected: u64 = 0u64
+    pub chunks_fetched: u64 = 0u64
+    pub range_gets_issued: u64 = 0u64
+    pub bytes_fetched: u64 = 0u64
+    pub total_storage_bytes: u64 = 0u64
+    pub l0_wal_rows_scanned: u64 = 0u64
+    pub result_rows: u64 = 0u64
+    pub elapsed_ns: u64 = 0u64
+}
+
+priv fn manifest_version_path(root_uri: str, version: u64) -> str {
+    let md = mongoblood.lakehouse.join_store_path(root_uri, "metadata")
+    mongoblood.lakehouse.join_store_path(md, "v${version}.zero.json")
+}
+
+priv fn manifest_current_path(root_uri: str) -> str {
+    let md = mongoblood.lakehouse.join_store_path(root_uri, "metadata")
+    mongoblood.lakehouse.join_store_path(md, "current.txt")
+}
+
+/// Persist `manifest` atomically via `put_if_absent` (CAS on `v<version>.zero.json`), then advance `current.txt`.
+pub fn persist_zero_manifest(
+    manifest: ZeroManifest,
+) needs { mongoblood.lakehouse.ObjectStore } fails { ZeroError } {
+    let vpath = manifest_version_path(manifest.root_uri, manifest.version)
+    let json = std.json.encode<ZeroManifest>(manifest)
+    mongoblood.lakehouse.ObjectStore.put_if_absent(vpath, json) catch {
+        mongoblood.lakehouse.LakehouseError.Conflict { path } => fail .Fenced { path }
+        e => fail .Store { msg: "$e" }
+    }
+    let cpath = manifest_current_path(manifest.root_uri)
+    let ver_txt = "${manifest.version}"
+    mongoblood.lakehouse.ObjectStore.put(cpath, ver_txt) catch {
+        e => fail .Store { msg: "$e" }
+    }
+}
+
+/// Load & path-confine the latest `ZeroManifest` from `root_uri` on any `ObjectStore`.
+pub fn load_zero_manifest(
+    root_uri: str,
+) -> ZeroManifest needs { mongoblood.lakehouse.ObjectStore } fails { ZeroError } {
+    let cpath = manifest_current_path(root_uri)
+    let cbytes = mongoblood.lakehouse.ObjectStore.get(cpath, 64u64) catch {
+        e => fail .Store { msg: "$e" }
+    }
+    let ctxt = std.text.from_utf8_slice(cbytes.view_of()) catch {
+        _ => fail .InvalidFormat { msg: "corrupt current.txt" }
+    }
+    let ver = std.num.parse_u64(ctxt.trim()) catch {
+        _ => fail .InvalidFormat { msg: "invalid version in current.txt" }
+    }
+    let vpath = mongoblood.lakehouse.confine_iceberg_path(root_uri, manifest_version_path(root_uri, ver)) catch {
+        e => fail .Store { msg: "$e" }
+    }
+    let mbytes = mongoblood.lakehouse.ObjectStore.get(vpath, mongoblood.lakehouse.MAX_ICEBERG_META_BYTES) catch {
+        e => fail .Store { msg: "$e" }
+    }
+    let mtxt = std.text.from_utf8_slice(mbytes.view_of()) catch {
+        _ => fail .InvalidFormat { msg: "corrupt utf-8 in manifest" }
+    }
+    let m = std.json.decode<ZeroManifest>(mtxt) catch {
+        e => fail .InvalidFormat { msg: e.format() }
+    }
+    // Enforce strict URI/path confinement on every segment & deletion vector path!
+    for i in 0..m.segments.len() {
+        let _ = mongoblood.lakehouse.confine_iceberg_path(root_uri, m.segments[i].f3b_path) catch {
+            e => fail .Store { msg: "$e" }
+        }
+        if !m.segments[i].dv_path.is_empty() {
+            let _ = mongoblood.lakehouse.confine_iceberg_path(root_uri, m.segments[i].dv_path) catch {
+                e => fail .Store { msg: "$e" }
+            }
+        }
+    }
+    m
+}
+
+/// Create a brand-new disaggregated MongoBlood-Zero table on `ObjectStore` (S3, GCS, LocalFs, or Memory).
+pub fn create_zero_table(
+    root_uri: str,
+    table_name: str,
+    sort_key: str = "_id",
+    granule_rows: u64 = mongoblood.columnar.DEFAULT_GRANULE_ROWS,
+) -> ZeroManifest needs { mongoblood.lakehouse.ObjectStore } fails { ZeroError } {
+    for sub in ["metadata", "wal", "data", "dvs"] {
+        let p = mongoblood.lakehouse.join_store_path(root_uri, sub)
+        mongoblood.lakehouse.ObjectStore.ensure_prefix(p) catch { e => fail .Store { msg: "$e" } }
+    }
+    let m = ZeroManifest {
+        table_name: table_name.clone(),
+        root_uri: root_uri.clone(),
+        sort_key: sort_key.clone(),
+        granule_rows,
+        version: 1u64,
+        epoch: 1u64,
+        last_compacted_wal_seq: 0u64,
+        next_segment_id: 1u64,
+        total_compacted_rows: 0u64,
+        segments: [],
+    }
+    persist_zero_manifest(m)?
+    m
+}
+
+// ============================================================================
+// Stateless OLTP Shard Writer (`ZeroWriter`) — Group-Commit WAL + RPO=0 Recovery
+// ============================================================================
+
+/// Stateless OLTP shard writer backed 100% by `ObjectStore`.
+/// Buffers writes for group-commit L0 WAL PUTs, maintains an in-memory L0 MemTable of
+/// committed uncompacted rows, and falls through to 4 KiB `.f3b` Range GETs for historical `_id`s!
+pub struct ZeroWriter {
+    pub manifest: ZeroManifest
+    pub next_wal_seq: u64
+    pub epoch: u64
+    pub hash_key: std.crypto.SipKey
+    /// Pending uncommitted mutations staged for the next group-commit PUT.
+    pub pending_ops: Vec<WalOp>
+    /// Committed uncompacted L0 documents (`canonical _id key -> raw BSON bytes`).
+    pub l0_docs: std.SecureMap<Vec<u8>, Vec<u8>>
+    /// Committed uncompacted L0 tombstones (`canonical _id key -> true`).
+    pub l0_tombstones: std.SecureMap<Vec<u8>, bool>
+    pub wal_puts: u64
+    pub total_ops_committed: u64
+}
+
+priv fn apply_wal_batch_to_l0(
+    batch: WalBatch,
+    mut l0_docs: std.SecureMap<Vec<u8>, Vec<u8>>,
+    mut l0_tombstones: std.SecureMap<Vec<u8>, bool>,
+) {
+    let kb = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0..batch.ops.len() {
+        match batch.ops[i] {
+            .Upsert { raw_bson } => {
+                if mongoblood.bson.find_field_raw(raw_bson.view_of(), "_id") is .Some(rf) {
+                    kb.clear()
+                    mongoblood.bson.encode_raw_key(raw_bson.view_of(), rf, mut kb)
+                    let key_v = kb.view_of().to_vec()
+                    let _ = l0_tombstones.remove(key_v.clone())
+                    l0_docs.insert(move key_v, raw_bson.clone())
+                }
+            }
+            .Delete { id_key } => {
+                let _ = l0_docs.remove(id_key.clone())
+                l0_tombstones.insert(id_key.clone(), true)
+            }
+        }
+    }
+}
+
+/// Create a brand-new `ZeroWriter` on `ObjectStore`.
+pub fn ZeroWriter.create(
+    root_uri: str,
+    table_name: str,
+    sort_key: str = "_id",
+    granule_rows: u64 = mongoblood.columnar.DEFAULT_GRANULE_ROWS,
+) -> ZeroWriter needs { mongoblood.lakehouse.ObjectStore } fails { ZeroError } {
+    let m = create_zero_table(root_uri, table_name, sort_key, granule_rows)?
+    let hkey = mongoblood.opstore.fresh_sip_key()
+    ZeroWriter {
+        manifest: move m,
+        next_wal_seq: 1u64,
+        epoch: 1u64,
+        hash_key: hkey,
+        pending_ops: [],
+        l0_docs: std.SecureMap.with_key<Vec<u8>, Vec<u8>>(hkey),
+        l0_tombstones: std.SecureMap.with_key<Vec<u8>, bool>(hkey),
+        wal_puts: 0u64,
+        total_ops_committed: 0u64,
+    }
+}
+
+/// Open an existing `ZeroWriter` from `ObjectStore` with **RPO=0 crash recovery**:
+/// loads the latest manifest and replays every committed L0 `.bsonlog` since `last_compacted_wal_seq`!
+pub fn ZeroWriter.open(
+    root_uri: str,
+    epoch: u64 = 2u64,
+) -> ZeroWriter needs { mongoblood.lakehouse.ObjectStore } fails { ZeroError } {
+    let m = load_zero_manifest(root_uri)?
+    let hkey = mongoblood.opstore.fresh_sip_key()
+    let l0_docs = std.SecureMap.with_key<Vec<u8>, Vec<u8>>(hkey)
+    let l0_tombstones = std.SecureMap.with_key<Vec<u8>, bool>(hkey)
+    let (highest_seq, batches) = wal_replay_from(root_uri, m.last_compacted_wal_seq + 1u64)?
+    for i in 0..batches.len() {
+        apply_wal_batch_to_l0(batches[i], mut l0_docs, mut l0_tombstones)
+    }
+    ZeroWriter {
+        manifest: move m,
+        next_wal_seq: highest_seq + 1u64,
+        epoch,
+        hash_key: hkey,
+        pending_ops: [],
+        l0_docs: move l0_docs,
+        l0_tombstones: move l0_tombstones,
+        wal_puts: 0u64,
+        total_ops_committed: 0u64,
+    }
+}
+
+/// Refresh manifest after an external stateless compactor published a newer snapshot,
+/// dropping already-compacted L0 rows cleanly.
+pub fn ZeroWriter.refresh_manifest(
+    mut w: ZeroWriter,
+) needs { mongoblood.lakehouse.ObjectStore } fails { ZeroError } {
+    let m = load_zero_manifest(w.manifest.root_uri)?
+    if m.version > w.manifest.version {
+        let l0_docs = std.SecureMap.with_key<Vec<u8>, Vec<u8>>(w.hash_key)
+        let l0_tombstones = std.SecureMap.with_key<Vec<u8>, bool>(w.hash_key)
+        let (highest_seq, batches) = wal_replay_from(m.root_uri, m.last_compacted_wal_seq + 1u64)?
+        for i in 0..batches.len() {
+            apply_wal_batch_to_l0(batches[i], mut l0_docs, mut l0_tombstones)
+        }
+        w.l0_docs = move l0_docs
+        w.l0_tombstones = move l0_tombstones
+        if highest_seq + 1u64 > w.next_wal_seq {
+            w.next_wal_seq = highest_seq + 1u64
+        }
+        w.manifest = move m
+    }
+}
+
+/// Stage a raw BSON insert/replace into the current group-commit batch.
+pub fn ZeroWriter.stage_upsert_raw(mut w: ZeroWriter, raw_bson: [u8]) fails { ZeroError } {
+    if raw_bson.len() > mongoblood.bson.MAX_BSON_DOC_SIZE {
+        fail .Bson { msg: "document exceeds 16 MiB MAX_BSON_DOC_SIZE" }
+    }
+    if mongoblood.bson.find_field_raw(raw_bson, "_id") is .None {
+        fail .Bson { msg: "document missing required _id field" }
+    }
+    w.pending_ops.push(.Upsert { raw_bson: raw_bson.to_vec() })
+}
+
+/// Stage a JSON document insert/replace into the current group-commit batch.
+pub fn ZeroWriter.stage_upsert_json(mut w: ZeroWriter, json: [u8]) fails { ZeroError } {
+    let raw = mongoblood.bson.json_to_bson(json) catch { e => fail .Bson { msg: "$e" } }
+    w.stage_upsert_raw(raw.view_of())?
+}
+
+/// Stage a document delete by `_id` into the current group-commit batch.
+pub fn ZeroWriter.stage_delete_id(mut w: ZeroWriter, id_val: mongoblood.bson.Value) {
+    let kb = std.bytes.Bytes.with_capacity(64u64)
+    mongoblood.bson.encode_canonical_key(id_val, mut kb)
+    w.pending_ops.push(.Delete { id_key: kb.view_of().to_vec() })
+}
+
+/// Group-commit ALL staged mutations in **ONE single CAS `ObjectStore.put_if_absent`**!
+/// Returns `(committed_wal_seq, ops_count, wal_bytes)`.
+/// Fails with `ZeroError.Fenced` if a newer writer already claimed `next_wal_seq`!
+pub fn ZeroWriter.commit_batch(
+    mut w: ZeroWriter,
+) -> (u64, u64, u64) needs { mongoblood.lakehouse.ObjectStore } fails { ZeroError } {
+    if w.pending_ops.is_empty() { return (w.next_wal_seq - 1u64, 0u64, 0u64) }
+    let seq = w.next_wal_seq
+    let ops_cnt = w.pending_ops.len()
+    let (_, nbytes) = wal_commit_batch(w.manifest.root_uri, seq, w.epoch, w.pending_ops.view_of())?
+
+    // Durable on S3/GCS! Now advance L0 MemTable & sequence counter.
+    let committed = std.mem.take(mut w.pending_ops)
+    apply_wal_batch_to_l0(WalBatch { seq, epoch: w.epoch, ops: move committed }, mut w.l0_docs, mut w.l0_tombstones)
+    w.next_wal_seq = seq + 1u64
+    w.wal_puts += 1u64
+    w.total_ops_committed += ops_cnt
+    (seq, ops_cnt, nbytes)
+}
+
+/// OLTP point lookup by `_id`: checks L0 MemTable first (0 S3 GETs!), then falls through to
+/// `.f3b` segments newest-to-oldest using 1% Bloom + ONE 4 KiB Zstd Range GET!
+pub fn ZeroWriter.find_by_id(
+    w: ZeroWriter,
+    id_val: mongoblood.bson.Value,
+) -> Option<mongoblood.bson.Document> needs { mongoblood.lakehouse.ObjectStore } fails { ZeroError } {
+    let kb = std.bytes.Bytes.with_capacity(64u64)
+    mongoblood.bson.encode_canonical_key(id_val, mut kb)
+    let id_key = kb.view_of()
+
+    if w.l0_tombstones.index_of_slice_opt(id_key) is .Some(_) { return .None }
+    if w.l0_docs.index_of_slice_opt(id_key) is .Some(si) {
+        let doc = mongoblood.bson.decode_doc(w.l0_docs.values_view()[si].view_of()) catch {
+            e => fail .Bson { msg: "$e" }
+        }
+        return .Some(move doc)
+    }
+    lookup_id_in_segments(w.manifest.segments.view_of(), id_val)?
+}
+
+priv fn load_segment_dv(
+    dv_path: str,
+) -> Option<bitmap.Roaring> needs { mongoblood.lakehouse.ObjectStore } fails { ZeroError } {
+    if dv_path.is_empty() { return .None }
+    let raw = mongoblood.lakehouse.ObjectStore.get(dv_path, 16_777_216u64) catch {
+        e => fail .Store { msg: "$e" }
+    }
+    let (_, dv) = decode_deletion_vector(raw.view_of())?
+    .Some(move dv)
+}
+
+priv fn lookup_id_in_segments(
+    segments: [ZeroSegmentEntry],
+    id_val: mongoblood.bson.Value,
+) -> Option<mongoblood.bson.Document> needs { mongoblood.lakehouse.ObjectStore } fails { ZeroError } {
+    // Search newest segment -> oldest segment so latest compacted version wins
+    let idx = segments.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let seg = segments[idx]
+        let dv_opt = load_segment_dv(seg.dv_path)?
+        let raw_opt: Option<Vec<u8>> = match dv_opt {
+            .Some(dv) => f3b_point_lookup(seg.f3b_path, seg.file_size, id_val, .Some(dv))?
+            .None => f3b_point_lookup(seg.f3b_path, seg.file_size, id_val, .None)?
+        }
+        if raw_opt is .Some(raw) {
+            let doc = mongoblood.bson.decode_doc(raw.view_of()) catch {
+                e => fail .Bson { msg: "$e" }
+            }
+            return .Some(move doc)
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Stateless Object-Store Compactor (L0 WAL -> `.f3b` + Iceberg v3 Roaring DVs + CAS!)
+// ============================================================================
+
+/// Stateless background compactor: can run on ANY compute node with access to `ObjectStore`!
+/// 1. Reads latest manifest + replays uncompacted L0 `.bsonlog` objects (`last_compacted_wal_seq + 1..`)
+/// 2. Coalesces mutations per `_id` (latest wins)
+/// 3. Marks overwritten/deleted rows in older `.f3b` segments via tiny Roaring Deletion Vectors
+///    (ZERO rewriting of existing `.f3b` segments!)
+/// 4. Builds ONE new sorted, sparse-indexed, Vortex + 4 KiB Zstd BSON `.f3b` hybrid segment
+/// 5. Atomically publishes `metadata/v<version+1>.zero.json` via CAS (`put_if_absent`)!
+pub fn compact_zero_table(
+    root_uri: str,
+) -> ZeroCompactReport needs { mongoblood.lakehouse.ObjectStore } fails { ZeroError } {
+    let manifest = load_zero_manifest(root_uri)?
+    let (highest_seq, batches) = wal_replay_from(root_uri, manifest.last_compacted_wal_seq + 1u64)?
+    if batches.is_empty() {
+        return ZeroCompactReport { new_version: manifest.version }
+    }
+
+    // Coalesce all L0 WAL batches by canonical `_id` key!
+    let hkey = mongoblood.opstore.fresh_sip_key()
+    let live_docs = std.SecureMap.with_key<Vec<u8>, Vec<u8>>(hkey)
+    let touched_ids = std.SecureMap.with_key<Vec<u8>, bool>(hkey)
+    let kb = std.bytes.Bytes.with_capacity(64u64)
+
+    for bi in 0..batches.len() {
+        let ops = batches[bi].ops
+        for oi in 0..ops.len() {
+            match ops[oi] {
+                .Upsert { raw_bson } => {
+                    if mongoblood.bson.find_field_raw(raw_bson.view_of(), "_id") is .Some(rf) {
+                        kb.clear()
+                        mongoblood.bson.encode_raw_key(raw_bson.view_of(), rf, mut kb)
+                        let kv = kb.view_of().to_vec()
+                        touched_ids.insert(kv.clone(), true)
+                        live_docs.insert(move kv, raw_bson.clone())
+                    }
+                }
+                .Delete { id_key } => {
+                    touched_ids.insert(id_key.clone(), true)
+                    let _ = live_docs.remove(id_key.clone())
+                }
+            }
+        }
+    }
+
+    let next_ver = manifest.version + 1u64
+    let updated_segs: Vec<ZeroSegmentEntry> = []
+    let dvs_updated: u64 = 0u64
+    let rows_tombstoned: u64 = 0u64
+    let touched_keys = touched_ids.keys()
+
+    // Step 3: Update Iceberg v3 Roaring Deletion Vectors on older `.f3b` segments for overwritten/deleted `_id`s!
+    for si in 0..manifest.segments.len() {
+        let seg = manifest.segments[si].clone()
+        if !touched_keys.is_empty() {
+            let foot = f3b_read_footer(seg.f3b_path, seg.file_size)?
+            let id_idx = f3b_read_id_index(seg.f3b_path, foot)?
+            let new_dels: Vec<u32> = []
+            for ti in 0..touched_keys.len() {
+                if id_idx.find_entry(touched_keys[ti].view_of()) is .Some(ent) {
+                    new_dels.push(ent.row_id)
+                }
+            }
+            if !new_dels.is_empty() {
+                let dv = match load_segment_dv(seg.dv_path)? {
+                    .Some(existing) => existing
+                    .None => bitmap.Roaring.new()
+                }
+                let added: u64 = 0u64
+                for di in 0..new_dels.len() {
+                    if dv.insert(new_dels[di]) { added += 1u64 }
+                }
+                if added > 0u64 {
+                    let dv_dir = mongoblood.lakehouse.join_store_path(root_uri, "dvs")
+                    let dv_path = mongoblood.lakehouse.join_store_path(dv_dir, "dv-${seg.segment_id}-v${next_ver}.roar")
+                    let dv_bytes = encode_deletion_vector(seg.segment_id, dv)
+                    mongoblood.lakehouse.ObjectStore.put(dv_path, dv_bytes.view_of()) catch {
+                        e => fail .Store { msg: "$e" }
+                    }
+                    seg.dv_path = move dv_path
+                    seg.deleted_rows = dv.len()
+                    dvs_updated += 1u64
+                    rows_tombstoned += added
+                }
+            }
+        }
+        updated_segs.push(move seg)
+    }
+
+    // Step 4: Build ONE new sorted, sparse-indexed, Vortex + 4 KiB Zstd BSON `.f3b` object from live L0 docs!
+    let live_vals = live_docs.values_view()
+    let rows_written: u64 = 0u64
+    let f3b_bytes_len: u64 = 0u64
+    let next_seg_id = manifest.next_segment_id
+
+    if !live_vals.is_empty() {
+        let slab: Vec<u8> = []
+        let docs = Vec.with_capacity<(u32, u64, u32)>(live_vals.len())
+        for i in 0..live_vals.len() {
+            let off = slab.len()
+            let d = live_vals[i].view_of()
+            for b in d { slab.push(b) }
+            docs.push((i.to_u32(), off, d.len().to_u32()))
+        }
+        let batch = mongoblood.opstore.DetachedBatch {
+            slab: move slab,
+            docs: move docs,
+            from_doc_id: 0u32,
+            to_doc_id: live_vals.len().to_u32(),
+        }
+        let f3_seg = mongoblood.columnar.build_segment_from_batch(
+            batch,
+            next_seg_id,
+            manifest.sort_key,
+            .None,
+            manifest.granule_rows,
+            true, // keep raw BSON so `.f3b` embeds 4 KiB Zstd BSON row blocks + `_id` SST!
+        )
+        let bounds = mongoblood.lakehouse.compute_segment_bounds(f3_seg)
+        rows_written = f3_seg.total_rows
+        let f3b_raw = encode_f3b(f3_seg)
+        f3b_bytes_len = f3b_raw.len()
+
+        let data_dir = mongoblood.lakehouse.join_store_path(root_uri, "data")
+        let f3b_path = mongoblood.lakehouse.join_store_path(data_dir, "seg-${next_seg_id}.f3b")
+        mongoblood.lakehouse.ObjectStore.put(f3b_path, f3b_raw.view_of()) catch {
+            e => fail .Store { msg: "$e" }
+        }
+        updated_segs.push(ZeroSegmentEntry {
+            segment_id: next_seg_id,
+            f3b_path: move f3b_path,
+            file_size: f3b_bytes_len,
+            row_count: rows_written,
+            dv_path: "",
+            deleted_rows: 0u64,
+            column_bounds: move bounds,
+        })
+        next_seg_id += 1u64
+    }
+
+    // Step 5: Atomic CAS Manifest Commit (`metadata/v<next_ver>.zero.json`)!
+    let new_manifest = ZeroManifest {
+        format_version: manifest.format_version,
+        table_name: manifest.table_name.clone(),
+        root_uri: manifest.root_uri.clone(),
+        sort_key: manifest.sort_key.clone(),
+        granule_rows: manifest.granule_rows,
+        version: next_ver,
+        epoch: manifest.epoch,
+        last_compacted_wal_seq: highest_seq,
+        next_segment_id: next_seg_id,
+        total_compacted_rows: manifest.total_compacted_rows + rows_written - rows_tombstoned,
+        segments: move updated_segs,
+    }
+    persist_zero_manifest(new_manifest)?
+
+    ZeroCompactReport {
+        new_version: next_ver,
+        wal_batches_compacted: batches.len(),
+        rows_written,
+        f3b_bytes: f3b_bytes_len,
+        dvs_updated,
+        rows_tombstoned,
+    }
+}
+
+// ============================================================================
+// Stateless Disaggregated Zero-Copy OLAP Query Engine (`ZeroReader`)
+// ============================================================================
+
+/// Elastic, completely stateless OLAP/OLTP reader over `ObjectStore`!
+/// Spin up 1..N `ZeroReader` compute nodes reading the EXACT SAME immutable `.f3b` objects
+/// with ZERO data duplication and ZERO locks against OLTP writers!
+/// Caches parsed immutable footers, `_id` SST/Bloom indexes, analytical metadata, and Roaring DVs
+/// per `segment_id` so repeated point lookups & OLAP queries skip re-deserializing metadata!
+pub struct ZeroReader {
+    pub manifest: ZeroManifest
+    pub hash_key: std.crypto.SipKey
+    pub l0_docs: std.SecureMap<Vec<u8>, Vec<u8>>
+    pub l0_tombstones: std.SecureMap<Vec<u8>, bool>
+    priv cached_footers: std.SecureMap<str, F3bFooter>
+    priv cached_id_idxs: std.SecureMap<str, F3bIdIndex>
+    priv cached_metas: std.SecureMap<str, F3bMeta>
+    priv cached_dvs: std.SecureMap<str, bitmap.Roaring>
+    priv cached_cols: std.SecureMap<str, Vec<Option<mongoblood.columnar.ColChunk>>>
+}
+
+/// Open a stateless `ZeroReader` against `root_uri` on `ObjectStore`.
+/// When `include_l0_wal = true` (default), replays uncompacted L0 WAL for strict real-time HTAP;
+/// when `false`, executes pure snapshot-consistent BI analytics directly from `.f3b` segments!
+pub fn ZeroReader.open(
+    root_uri: str,
+    include_l0_wal: bool = true,
+) -> ZeroReader needs { mongoblood.lakehouse.ObjectStore } fails { ZeroError } {
+    let m = load_zero_manifest(root_uri)?
+    let hkey = mongoblood.opstore.fresh_sip_key()
+    let l0_docs = std.SecureMap.with_key<Vec<u8>, Vec<u8>>(hkey)
+    let l0_tombstones = std.SecureMap.with_key<Vec<u8>, bool>(hkey)
+    if include_l0_wal {
+        let (_, batches) = wal_replay_from(root_uri, m.last_compacted_wal_seq + 1u64)?
+        for i in 0..batches.len() {
+            apply_wal_batch_to_l0(batches[i], mut l0_docs, mut l0_tombstones)
+        }
+    }
+    ZeroReader {
+        manifest: move m,
+        hash_key: hkey,
+        l0_docs: move l0_docs,
+        l0_tombstones: move l0_tombstones,
+        cached_footers: std.SecureMap.with_key<str, F3bFooter>(hkey),
+        cached_id_idxs: std.SecureMap.with_key<str, F3bIdIndex>(hkey),
+        cached_metas: std.SecureMap.with_key<str, F3bMeta>(hkey),
+        cached_dvs: std.SecureMap.with_key<str, bitmap.Roaring>(hkey),
+        cached_cols: std.SecureMap.with_key<str, Vec<Option<mongoblood.columnar.ColChunk>>>(hkey),
+    }
+}
+
+/// Clear in-memory parsed metadata & decoded chunk caches (for cold-start benchmarking).
+pub fn ZeroReader.clear_parsed_cache(mut r: ZeroReader) {
+    r.cached_footers = std.SecureMap.with_key<str, F3bFooter>(r.hash_key)
+    r.cached_id_idxs = std.SecureMap.with_key<str, F3bIdIndex>(r.hash_key)
+    r.cached_metas = std.SecureMap.with_key<str, F3bMeta>(r.hash_key)
+    r.cached_dvs = std.SecureMap.with_key<str, bitmap.Roaring>(r.hash_key)
+    r.cached_cols = std.SecureMap.with_key<str, Vec<Option<mongoblood.columnar.ColChunk>>>(r.hash_key)
+}
+
+priv fn ZeroReader.get_or_load_footer(
+    mut r: ZeroReader,
+    seg: ZeroSegmentEntry,
+) -> F3bFooter needs { mongoblood.lakehouse.ObjectStore } fails { ZeroError } {
+    if r.cached_footers.index_of_str_opt(seg.f3b_path) is .Some(si) {
+        return r.cached_footers.values_view()[si]
+    }
+    let f = f3b_read_footer(seg.f3b_path, seg.file_size)?
+    r.cached_footers.insert(seg.f3b_path.clone(), f)
+    f
+}
+
+priv fn ZeroReader.ensure_id_index(
+    mut r: ZeroReader,
+    seg: ZeroSegmentEntry,
+) -> u64 needs { mongoblood.lakehouse.ObjectStore } fails { ZeroError } {
+    if r.cached_id_idxs.index_of_str_opt(seg.f3b_path) is .Some(slot) {
+        return slot
+    }
+    let foot = r.get_or_load_footer(seg)?
+    let idx = f3b_read_id_index(seg.f3b_path, foot)?
+    r.cached_id_idxs.insert(seg.f3b_path.clone(), move idx)
+    r.cached_id_idxs.index_of_str_opt(seg.f3b_path) ?? 0u64
+}
+
+priv fn ZeroReader.ensure_meta(
+    mut r: ZeroReader,
+    seg: ZeroSegmentEntry,
+) -> u64 needs { mongoblood.lakehouse.ObjectStore } fails { ZeroError } {
+    if r.cached_metas.index_of_str_opt(seg.f3b_path) is .Some(slot) {
+        return slot
+    }
+    let foot = r.get_or_load_footer(seg)?
+    let meta = f3b_read_meta(seg.f3b_path, foot)?
+    r.cached_metas.insert(seg.f3b_path.clone(), move meta)
+    r.cached_metas.index_of_str_opt(seg.f3b_path) ?? 0u64
+}
+
+priv fn ZeroReader.get_or_load_dv(
+    mut r: ZeroReader,
+    dv_path: str,
+) -> Option<bitmap.Roaring> needs { mongoblood.lakehouse.ObjectStore } fails { ZeroError } {
+    if dv_path.is_empty() { return .None }
+    if r.cached_dvs.index_of_str_opt(dv_path) is .Some(si) {
+        return .Some(r.cached_dvs.values_view()[si].clone())
+    }
+    let dv_opt = load_segment_dv(dv_path)?
+    if dv_opt is .Some(dv) {
+        r.cached_dvs.insert(dv_path.clone(), dv.clone())
+        return .Some(move dv)
+    }
+    .None
+}
+
+/// Stateless OLTP `_id` point lookup (checks L0 WAL delta -> cached 1% Bloom & `_id` SST -> ONE 4 KiB Zstd Range GET!).
+pub fn ZeroReader.find_by_id(
+    mut r: ZeroReader,
+    id_val: mongoblood.bson.Value,
+) -> Option<mongoblood.bson.Document> needs { mongoblood.lakehouse.ObjectStore } fails { ZeroError } {
+    let kb = std.bytes.Bytes.with_capacity(64u64)
+    mongoblood.bson.encode_canonical_key(id_val, mut kb)
+    let id_key = kb.view_of()
+    if r.l0_tombstones.index_of_slice_opt(id_key) is .Some(_) { return .None }
+    if r.l0_docs.index_of_slice_opt(id_key) is .Some(si) {
+        let doc = mongoblood.bson.decode_doc(r.l0_docs.values_view()[si].view_of()) catch {
+            e => fail .Bson { msg: "$e" }
+        }
+        return .Some(move doc)
+    }
+    let idx = r.manifest.segments.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let seg = r.manifest.segments[idx].clone()
+        let islot = r.ensure_id_index(seg)?
+        let ent_and_blk: Option<(F3bIdLoc, F3bBlockRange)> = {
+            let id_idx = r.cached_id_idxs.values_view()[islot]
+            match id_idx.find_entry(id_key) {
+                .Some(e) => .Some((e, id_idx.blocks[e.block_idx.to_u64()]))
+                .None => .None
+            }
+        }
+        let .Some((entry, blk_rng)) = ent_and_blk else { continue }
+        // Check cached Roaring Deletion Vector BEFORE issuing the 4 KiB block Range GET!
+        if !seg.dv_path.is_empty() {
+            if r.get_or_load_dv(seg.dv_path)? is .Some(dv) {
+                if dv.contains(entry.row_id) { continue }
+            }
+        }
+        // Fetch ONLY the ONE 4 KiB Zstd BSON row block via ObjectStore.get_range!
+        let blk_raw = mongoblood.lakehouse.ObjectStore.get_range(seg.f3b_path, blk_rng.offset, blk_rng.len.to_u64()) catch {
+            e => fail .Store { msg: "$e" }
+        }
+        let blk_payload = verify_trailing_crc(blk_raw.view_of())?
+        if blk_payload.len() < 4u64 { fail .InvalidFormat { msg: "truncated BSON block header" } }
+        let uncomp_len = std.bytes.load_u32_le(blk_payload, 0u64).to_u64()
+        if uncomp_len > MAX_F3B_BLOCK_UNCOMP { fail .InvalidFormat { msg: "BSON block uncompressed len exceeds cap" } }
+        let decomp = std.compress.zstd.decompress(blk_payload[4u64..blk_payload.len()], uncomp_len) catch {
+            e => fail .InvalidFormat { msg: "zstd decompress failed: $e" }
+        }
+        let s = entry.in_block_off.to_u64()
+        let e = s + entry.doc_len.to_u64()
+        if e > decomp.len() { fail .InvalidFormat { msg: "_id entry offset out of block bounds" } }
+        let doc = mongoblood.bson.decode_doc(decomp.view_of()[s..e]) catch {
+            err => fail .Bson { msg: "$err" }
+        }
+        return .Some(move doc)
+    }
+    .None
+}
+
+// --- Projected Column Extraction + Segment/Granule Pruning Helpers ---
+
+priv fn add_unique_col(mut cols: Vec<str>, name: str) {
+    for i in 0..cols.len() {
+        if cols[i] == name { return }
+    }
+    cols.push(name.clone())
+}
+
+priv fn collect_filter_cols(f: mongoblood.mql.Filter, mut cols: Vec<str>) {
+    match f {
+        .All => {}
+        .And(cs) | .Or(cs) => { for i in 0..cs.len() { collect_filter_cols(cs[i], mut cols) } }
+        .Not(inner) => collect_filter_cols(inner.view(), mut cols)
+        .Cmp { field, .. } | .In { field, .. } | .Exists { field, .. } | .Regex { field, .. } => {
+            add_unique_col(mut cols, field)
+        }
+    }
+}
+
+priv fn collect_acc_cols(accs: [mongoblood.mql.AccSpec], mut cols: Vec<str>) {
+    for i in 0..accs.len() {
+        match accs[i].op {
+            .Count => {}
+            .Sum(f) | .Avg(f) | .Min(f) | .Max(f) | .First(f) | .Last(f) | .ApproxCountDistinct(f) => {
+                add_unique_col(mut cols, f)
+            }
+            .Percentile { field, .. } => add_unique_col(mut cols, field)
+        }
+    }
+}
+
+/// Prune an entire `.f3b` object BEFORE reading its footer using Iceberg-style `column_bounds`!
+priv fn segment_bounds_can_match(bounds: [mongoblood.lakehouse.FileColBounds], f: mongoblood.mql.Filter) -> bool {
+    match f {
+        .All => true
+        .And(cs) => {
+            for i in 0..cs.len() {
+                if !segment_bounds_can_match(bounds, cs[i]) { return false }
+            }
+            true
+        }
+        .Or(cs) => {
+            for i in 0..cs.len() {
+                if segment_bounds_can_match(bounds, cs[i]) { return true }
+            }
+            false
+        }
+        .Cmp { field, op, value } => {
+            for bi in 0..bounds.len() {
+                let b = bounds[bi]
+                if b.col_name != field { continue }
+                if b.non_null_count == 0u64 { return value is .Null }
+                if b.col_type == "long" {
+                    if value.as_i64() is .Some(t) {
+                        return match op {
+                            .Eq => t >= b.min_i64 && t <= b.max_i64
+                            .Ne => !(b.min_i64 == t && b.max_i64 == t)
+                            .Lt => b.min_i64 < t
+                            .Le => b.min_i64 <= t
+                            .Gt => b.max_i64 > t
+                            .Ge => b.max_i64 >= t
+                        }
+                    }
+                } else if b.col_type == "double" {
+                    if value.as_f64() is .Some(t) && !t.is_nan() {
+                        return match op {
+                            .Eq => t >= b.min_f64 && t <= b.max_f64
+                            .Ne => !(b.min_f64 == t && b.max_f64 == t)
+                            .Lt => b.min_f64 < t
+                            .Le => b.min_f64 <= t
+                            .Gt => b.max_f64 > t
+                            .Ge => b.max_f64 >= t
+                        }
+                    }
+                } else if b.col_type == "string" {
+                    if value is .Str(t) {
+                        let cmin = std.bytes.cmp(t, b.min_str)
+                        let cmax = std.bytes.cmp(t, b.max_str)
+                        return match op {
+                            .Eq => cmin != .Less && cmax != .Greater
+                            .Ne => !(cmin == .Equal && cmax == .Equal)
+                            .Lt => std.bytes.cmp(b.min_str, t) == .Less
+                            .Le => std.bytes.cmp(b.min_str, t) != .Greater
+                            .Gt => std.bytes.cmp(b.max_str, t) == .Greater
+                            .Ge => std.bytes.cmp(b.max_str, t) != .Less
+                        }
+                    }
+                }
+            }
+            true
+        }
+        _ => true
+    }
+}
+
+priv fn flatten_and_clauses(f: mongoblood.mql.Filter, mut out: Vec<mongoblood.mql.Filter>) {
+    match f {
+        .And(cs) => { for i in 0..cs.len() { flatten_and_clauses(cs[i], mut out) } }
+        .All => {}
+        _ => out.push(f.clone())
+    }
+}
+
+/// Firebolt O(log G) Sparse Primary Index granule pruning over `F3bMeta` BEFORE any column Range GET!
+priv fn prune_f3b_sparse(meta: F3bMeta, filter: mongoblood.mql.Filter) -> (u64, u64) {
+    let ng = meta.granules.len()
+    if ng == 0u64 || meta.sparse_index.is_empty() { return (0u64, ng) }
+    let clauses: Vec<mongoblood.mql.Filter> = []
+    flatten_and_clauses(filter, mut clauses)
+    let lo_key: Option<Vec<u8>> = .None
+    let hi_key: Option<Vec<u8>> = .None
+    let kb = std.bytes.Bytes.with_capacity(64u64)
+
+    for i in 0..clauses.len() {
+        if clauses[i] is .Cmp { field, op, value } && field == meta.sort_key {
+            kb.clear()
+            mongoblood.bson.encode_canonical_key(value, mut kb)
+            let kv = kb.view_of().to_vec()
+            match op {
+                .Eq => { lo_key = .Some(kv.clone()); hi_key = .Some(move kv) }
+                .Ge | .Gt => lo_key = .Some(move kv)
+                .Le | .Lt => hi_key = .Some(move kv)
+                .Ne => {}
+            }
+        }
+    }
+    if lo_key is .None && hi_key is .None { return (0u64, ng) }
+
+    let g_lo: u64 = 0u64
+    let g_hi: u64 = ng
+    if lo_key is .Some(lk) {
+        let a: u64 = 0u64
+        let b: u64 = ng
+        while a < b {
+            let mid = a + ((b - a) >> 1u64)
+            if std.bytes.cmp(meta.sparse_index[mid].last_key, lk) == .Less { a = mid + 1u64 }
+            else { b = mid }
+        }
+        g_lo = a
+    }
+    if hi_key is .Some(hk) {
+        let a: u64 = g_lo
+        let b: u64 = ng
+        while a < b {
+            let mid = a + ((b - a) >> 1u64)
+            if std.bytes.cmp(meta.sparse_index[mid].first_key, hk) == .Greater { b = mid }
+            else { a = mid + 1u64 }
+        }
+        g_hi = a
+    }
+    if g_lo > g_hi { (0u64, 0u64) } else { (g_lo, g_hi) }
+}
+
+/// Per-granule Zone Map + Column Bloom pruning over `F3bGranuleMeta` BEFORE any column Range GET!
+priv fn f3b_granule_can_match(meta: F3bMeta, gm: F3bGranuleMeta, filter: mongoblood.mql.Filter) -> (bool, bool) {
+    match filter {
+        .All => (true, false)
+        .And(cs) => {
+            for i in 0..cs.len() {
+                let (ok, bl) = f3b_granule_can_match(meta, gm, cs[i])
+                if !ok { return (false, bl) }
+            }
+            (true, false)
+        }
+        .Or(cs) => {
+            let all_bl = true
+            for i in 0..cs.len() {
+                let (ok, bl) = f3b_granule_can_match(meta, gm, cs[i])
+                if ok { return (true, false) }
+                if !bl { all_bl = false }
+            }
+            (false, all_bl)
+        }
+        .Cmp { field, op, value } => {
+            let .Some(ci) = meta.find_col(field) else { return (true, false) }
+            let zm = gm.cols[ci].zone_map
+            match zm.col_type {
+                .I64 => {
+                    if value.as_i64() is .Some(t) { return zm.can_match_i64(op, t) }
+                    (true, false)
+                }
+                .F64 => {
+                    if value.as_f64() is .Some(t) { return (zm.can_match_f64(op, t), false) }
+                    (true, false)
+                }
+                .Str => {
+                    if value is .Str(t) { return zm.can_match_str(op, t) }
+                    (true, false)
+                }
+                .Bool => (true, false)
+            }
+        }
+        _ => (true, false)
+    }
+}
+
+/// Mask out deleted rows from a granule selection bitset using an Iceberg v3 Roaring Deletion Vector!
+priv fn mask_dv_granule(dv: bitmap.Roaring, row_start: u64, row_count: u64, mut sel: [u64]) {
+    if dv.is_empty() || row_count == 0u64 { return }
+    if dv.range_cardinality(row_start, row_start + row_count) == 0u64 { return }
+    for r in 0..row_count {
+        if dv.contains((row_start + r).to_u32()) {
+            sel[r >> 6u64] &= ~(1u64 << (r & 63u64))
+        }
+    }
+}
+
+/// Evaluate an MQL `Filter` using SIMD Compute-on-Encoded kernels over ONLY projected `ColChunk`s!
+priv fn eval_filter_projected(
+    meta: F3bMeta,
+    chunks: [Option<mongoblood.columnar.ColChunk>],
+    row_count: u64,
+    filter: mongoblood.mql.Filter,
+    mut sel: [u64],
+) {
+    match filter {
+        .All => {}
+        .And(cs) => {
+            for i in 0..cs.len() {
+                eval_filter_projected(meta, chunks, row_count, cs[i], mut sel)
+                if !mongoblood.columnar.sel_any(sel) { return }
+            }
+        }
+        .Or(cs) => {
+            let acc = mongoblood.columnar.sel_none(row_count)
+            for i in 0..cs.len() {
+                let br = sel.to_vec()
+                eval_filter_projected(meta, chunks, row_count, cs[i], mut br.view_of_mut())
+                mongoblood.columnar.sel_or_with(mut acc.view_of_mut(), br.view_of())
+            }
+            for w in 0..sel.len() { sel[w] = acc[w] }
+        }
+        .Not(inner) => {
+            let sub = sel.to_vec()
+            eval_filter_projected(meta, chunks, row_count, inner.view(), mut sub.view_of_mut())
+            mongoblood.columnar.sel_and_not_with(mut sel, sub.view_of())
+        }
+        .Cmp { field, op, value } => {
+            let .Some(ci) = meta.find_col(field) else {
+                mongoblood.columnar.sel_clear_all(mut sel); return
+            }
+            let .Some(col) = chunks[ci] else {
+                mongoblood.columnar.sel_clear_all(mut sel); return
+            }
+            if value is .Null {
+                if col.all_valid {
+                    if op is .Eq { mongoblood.columnar.sel_clear_all(mut sel) }
+                } else if op is .Eq {
+                    mongoblood.columnar.sel_and_not_with(mut sel, col.valid_bits.view_of())
+                } else if op is .Ne {
+                    mongoblood.columnar.sel_and_with(mut sel, col.valid_bits.view_of())
+                } else {
+                    mongoblood.columnar.sel_clear_all(mut sel)
+                }
+                return
+            }
+            col.mask_valid(mut sel)
+            match col.data {
+                .I64(enc) => {
+                    if value.as_i64() is .Some(t) { enc.filter(op, t, mut sel) }
+                    else if !(op is .Ne) { mongoblood.columnar.sel_clear_all(mut sel) }
+                }
+                .F64(enc) => {
+                    if value.as_f64() is .Some(t) { enc.filter(op, t, mut sel) }
+                    else if !(op is .Ne) { mongoblood.columnar.sel_clear_all(mut sel) }
+                }
+                .Str(enc) => {
+                    if value is .Str(t) {
+                        match op {
+                            .Eq => enc.filter_eq(t, false, mut sel)
+                            .Ne => enc.filter_eq(t, true, mut sel)
+                            _ => enc.filter_pred({ sb =>
+                                let c = std.bytes.cmp(sb, t)
+                                match op {
+                                    .Lt => c == .Less
+                                    .Le => c != .Greater
+                                    .Gt => c == .Greater
+                                    .Ge => c != .Less
+                                    _ => false
+                                }
+                            }, mut sel)
+                        }
+                    } else if !(op is .Ne) { mongoblood.columnar.sel_clear_all(mut sel) }
+                }
+                .Bool(enc) => {
+                    if value is .Bool(b) {
+                        match op {
+                            .Eq => enc.filter_eq(b, mut sel)
+                            .Ne => enc.filter_eq(!b, mut sel)
+                            _ => mongoblood.columnar.sel_clear_all(mut sel)
+                        }
+                    } else if !(op is .Ne) { mongoblood.columnar.sel_clear_all(mut sel) }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Accumulate projected SIMD global aggregation over ONE fetched granule!
+priv fn accum_projected_global(
+    meta: F3bMeta,
+    chunks: [Option<mongoblood.columnar.ColChunk>],
+    sel: [u64],
+    accs: [mongoblood.mql.AccSpec],
+    mut states: Vec<mongoblood.mql.AccState>,
+) {
+    let matched_cnt = mongoblood.columnar.simd_count_sel(sel)
+    if matched_cnt == 0u64 { return }
+    for ai in 0..accs.len() {
+        let op = accs[ai].op
+        match op {
+            .Count => states[ai].count += matched_cnt
+            .Sum(f) | .Avg(f) => {
+                if meta.find_col(f) is .Some(ci) {
+                    if chunks[ci] is .Some(col) {
+                        let csel = sel.to_vec()
+                        col.mask_valid(mut csel.view_of_mut())
+                        let n = mongoblood.columnar.simd_count_sel(csel.view_of())
+                        if n > 0u64 {
+                            match col.data {
+                                .I64(enc) => {
+                                    let (s, cnt_v) = enc.sum_masked(csel.view_of())
+                                    states[ai].count += cnt_v
+                                    states[ai].sum_i64 += s
+                                    states[ai].sum_f64 = states[ai].sum_f64 + s.to_f64()
+                                }
+                                .F64(enc) => {
+                                    let (s, cnt_v) = enc.sum_masked(csel.view_of())
+                                    states[ai].count += cnt_v
+                                    states[ai].is_float = true
+                                    states[ai].sum_f64 = states[ai].sum_f64 + s
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            .Min(f) | .Max(f) => {
+                if meta.find_col(f) is .Some(ci) {
+                    if chunks[ci] is .Some(col) {
+                        let csel = sel.to_vec()
+                        col.mask_valid(mut csel.view_of_mut())
+                        match col.data {
+                            .I64(enc) => {
+                                let (has, mn, mx) = enc.minmax_masked(csel.view_of())
+                                if has {
+                                    states[ai].add_i64(op, mn)
+                                    states[ai].add_i64(op, mx)
+                                }
+                            }
+                            .F64(enc) => {
+                                let (has, mn, mx) = enc.minmax_masked(csel.view_of())
+                                if has {
+                                    states[ai].add_f64(op, mn)
+                                    states[ai].add_f64(op, mx)
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Accumulate projected SIMD Dictionary Direct-Array GROUP BY over ONE fetched granule!
+priv fn accum_projected_grouped(
+    meta: F3bMeta,
+    chunks: [Option<mongoblood.columnar.ColChunk>],
+    row_count: u64,
+    sel: [u64],
+    group_field: str,
+    accs: [mongoblood.mql.AccSpec],
+    mut groups_map: std.SecureMap<Vec<u8>, u64>,
+    mut group_keys: Vec<mongoblood.bson.Value>,
+    mut group_states: Vec<Vec<mongoblood.mql.AccState>>,
+) {
+    if !mongoblood.columnar.sel_any(sel) { return }
+    let .Some(gci) = meta.find_col(group_field) else { return }
+    let .Some(gcol) = chunks[gci] else { return }
+    let n_accs = accs.len()
+    let kb = std.bytes.Bytes.with_capacity(64u64)
+
+    // FAST PATH: Zero-hash DictStr direct-array accumulation!
+    if gcol.all_valid && gcol.data is .Str(.Dict(dict)) {
+        let dl = dict.num_entries()
+        let g_cnt = Vec.filled<u64>(dl, 0u64)
+        let acc_i64 = Vec.with_capacity<Vec<i64>>(n_accs)
+        let acc_f64 = Vec.with_capacity<Vec<f64>>(n_accs)
+        for ai in 0..n_accs {
+            acc_i64.push(Vec.filled<i64>(dl, 0))
+            acc_f64.push(Vec.filled<f64>(dl, 0.0))
+        }
+        let words = mongoblood.columnar.bitset_words(row_count)
+        let sel_rows: Vec<u32> = []
+        let sel_codes: Vec<u32> = []
+        match dict.codes {
+            .U8(cs) => {
+                let cv = cs.view_of()
+                for w in 0..words {
+                    let bits = sel[w]
+                    if bits == 0u64 { continue }
+                    let base = w * 64u64
+                    while bits != 0u64 {
+                        let tz = bits.trailing_zeros()
+                        bits &= bits - 1u64
+                        let r = base + tz
+                        if r < row_count {
+                            let c = cv[r].to_u64()
+                            g_cnt[c] += 1u64
+                            sel_rows.push(r.to_u32())
+                            sel_codes.push(c.to_u32())
+                        }
+                    }
+                }
+            }
+            .U16(cs) => {
+                let cv = cs.view_of()
+                for w in 0..words {
+                    let bits = sel[w]
+                    if bits == 0u64 { continue }
+                    let base = w * 64u64
+                    while bits != 0u64 {
+                        let tz = bits.trailing_zeros()
+                        bits &= bits - 1u64
+                        let r = base + tz
+                        if r < row_count {
+                            let c = cv[r].to_u64()
+                            g_cnt[c] += 1u64
+                            sel_rows.push(r.to_u32())
+                            sel_codes.push(c.to_u32())
+                        }
+                    }
+                }
+            }
+            .U32(cs) => {
+                let cv = cs.view_of()
+                for w in 0..words {
+                    let bits = sel[w]
+                    if bits == 0u64 { continue }
+                    let base = w * 64u64
+                    while bits != 0u64 {
+                        let tz = bits.trailing_zeros()
+                        bits &= bits - 1u64
+                        let r = base + tz
+                        if r < row_count {
+                            let c = cv[r].to_u64()
+                            g_cnt[c] += 1u64
+                            sel_rows.push(r.to_u32())
+                            sel_codes.push(c.to_u32())
+                        }
+                    }
+                }
+            }
+        }
+        let n_sel = sel_rows.len()
+        for ai in 0..n_accs {
+            match accs[ai].op {
+                .Sum(f) | .Avg(f) => {
+                    if meta.find_col(f) is .Some(ci) {
+                        if chunks[ci] is .Some(col) {
+                            match col.data {
+                                .I64(enc) => {
+                                    let dst = std.mem.take(mut acc_i64[ai])
+                                    for k in 0..n_sel {
+                                        let r = sel_rows[k].to_u64()
+                                        if col.is_valid(r) {
+                                            dst[sel_codes[k].to_u64()] += enc.get(r)
+                                        }
+                                    }
+                                    acc_i64[ai] = move dst
+                                }
+                                .F64(enc) => {
+                                    let dst = std.mem.take(mut acc_f64[ai])
+                                    for k in 0..n_sel {
+                                        let r = sel_rows[k].to_u64()
+                                        if col.is_valid(r) {
+                                            dst[sel_codes[k].to_u64()] = dst[sel_codes[k].to_u64()] + enc.get(r)
+                                        }
+                                    }
+                                    acc_f64[ai] = move dst
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Merge per-dictionary-code accumulators into `groups_map`
+        for code in 0..dl {
+            let cnt = g_cnt[code]
+            if cnt == 0u64 { continue }
+            let ks = std.text.from_utf8_lossy(dict.entry_bytes(code))
+            let kv = mongoblood.bson.Value.Str(ks)
+            kb.clear()
+            mongoblood.bson.encode_canonical_key(kv, mut kb)
+            let gi_idx: u64 = match groups_map.index_of_slice_opt(kb.view_of()) {
+                .Some(si) => groups_map.values_view()[si]
+                .None => {
+                    let idx = group_keys.len()
+                    let row_st = Vec.with_capacity<mongoblood.mql.AccState>(n_accs)
+                    for ai in 0..n_accs { row_st.push(mongoblood.mql.AccState.new(accs[ai].op)) }
+                    groups_map.insert(kb.view_of().to_vec(), idx)
+                    group_keys.push(kv)
+                    group_states.push(move row_st)
+                    idx
+                }
+            }
+            for ai in 0..n_accs {
+                match accs[ai].op {
+                    .Count => group_states[gi_idx][ai].count += cnt
+                    .Sum(f) | .Avg(f) => {
+                        if meta.find_col(f) is .Some(ci) {
+                            if chunks[ci] is .Some(col) {
+                                match col.data {
+                                    .I64(_) => {
+                                        let s = acc_i64[ai][code]
+                                        group_states[gi_idx][ai].count += cnt
+                                        group_states[gi_idx][ai].sum_i64 += s
+                                        group_states[gi_idx][ai].sum_f64 = group_states[gi_idx][ai].sum_f64 + s.to_f64()
+                                    }
+                                    .F64(_) => {
+                                        let s = acc_f64[ai][code]
+                                        group_states[gi_idx][ai].count += cnt
+                                        group_states[gi_idx][ai].is_float = true
+                                        group_states[gi_idx][ai].sum_f64 = group_states[gi_idx][ai].sum_f64 + s
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// Ensure every granule in `surviving` for column `ci` is loaded & decoded in `r.cached_cols`,
+/// coalescing contiguous missing granules into ONE `f3b_read_col_stripe` Range GET per run!
+/// Returns `(cache_slot, range_gets_issued, chunks_fetched, bytes_fetched)`.
+priv fn ZeroReader.ensure_col_granules(
+    mut r: ZeroReader,
+    seg_path: str,
+    meta: F3bMeta,
+    ci: u64,
+    surviving: [u64],
+) -> (u64, u64, u64, u64) needs { mongoblood.lakehouse.ObjectStore } fails { ZeroError } {
+    let ck = "${seg_path}#c${ci}"
+    let ng = meta.granules.len()
+    let cslot: u64 = match r.cached_cols.index_of_str_opt(ck) {
+        .Some(si) => si
+        .None => {
+            let empty_col: Vec<Option<mongoblood.columnar.ColChunk>> = Vec.with_capacity<Option<mongoblood.columnar.ColChunk>>(ng)
+            for _ in 0..ng { empty_col.push(.None) }
+            r.cached_cols.insert(ck.clone(), move empty_col)
+            r.cached_cols.index_of_str_opt(ck) ?? 0u64
+        }
+    }
+
+    // Collect missing granules and coalesce consecutive indices into contiguous column-major runs!
+    let runs: Vec<(u64, u64)> = []
+    {
+        let col_vec = r.cached_cols.values_view()[cslot]
+        let i: u64 = 0u64
+        while i < surviving.len() {
+            let g0 = surviving[i]
+            if col_vec[g0] is .Some(_) {
+                i += 1u64
+                continue
+            }
+            let g_end = g0 + 1u64
+            i += 1u64
+            while i < surviving.len() && surviving[i] == g_end && col_vec[g_end] is .None {
+                g_end += 1u64
+                i += 1u64
+            }
+            runs.push((g0, g_end))
+        }
+    }
+
+    let gets: u64 = 0u64
+    let chunks_cnt: u64 = 0u64
+    let bytes_cnt: u64 = 0u64
+    for ri in 0..runs.len() {
+        let (rs, re) = runs[ri]
+        let (decoded, blen) = f3b_read_col_stripe(seg_path, meta, ci, rs, re)?
+        gets += 1u64
+        chunks_cnt += decoded.len()
+        bytes_cnt += blen
+        r.cached_cols.with_value_mut(cslot) { mut col_vec =>
+            for k in 0..decoded.len() {
+                col_vec[rs + k] = .Some(decoded[k].clone())
+            }
+        }
+    }
+    (cslot, gets, chunks_cnt, bytes_cnt)
+}
+
+/// Zero-copy filter evaluation directly against `ZeroReader`'s decoded column cache (`all_cols[col_slots[ci]][gi]`)!
+priv fn eval_filter_cached_granule(
+    meta: F3bMeta,
+    all_cols: [Vec<Option<mongoblood.columnar.ColChunk>>],
+    col_slots: [u64],
+    gi: u64,
+    row_count: u64,
+    filter: mongoblood.mql.Filter,
+    mut sel: [u64],
+) {
+    match filter {
+        .All => {}
+        .And(cs) => {
+            for i in 0..cs.len() {
+                eval_filter_cached_granule(meta, all_cols, col_slots, gi, row_count, cs[i], mut sel)
+                if !mongoblood.columnar.sel_any(sel) { return }
+            }
+        }
+        .Or(cs) => {
+            let acc = mongoblood.columnar.sel_none(row_count)
+            for i in 0..cs.len() {
+                let br = sel.to_vec()
+                eval_filter_cached_granule(meta, all_cols, col_slots, gi, row_count, cs[i], mut br.view_of_mut())
+                mongoblood.columnar.sel_or_with(mut acc.view_of_mut(), br.view_of())
+            }
+            for w in 0..sel.len() { sel[w] = acc[w] }
+        }
+        .Not(inner) => {
+            let sub = sel.to_vec()
+            eval_filter_cached_granule(meta, all_cols, col_slots, gi, row_count, inner.view(), mut sub.view_of_mut())
+            mongoblood.columnar.sel_and_not_with(mut sel, sub.view_of())
+        }
+        .Cmp { field, op, value } => {
+            let .Some(ci) = meta.find_col(field) else {
+                mongoblood.columnar.sel_clear_all(mut sel); return
+            }
+            let cslot = col_slots[ci]
+            if cslot == std.u64.MAX { mongoblood.columnar.sel_clear_all(mut sel); return }
+            let .Some(col) = all_cols[cslot][gi] else {
+                mongoblood.columnar.sel_clear_all(mut sel); return
+            }
+            if value is .Null {
+                if col.all_valid {
+                    if op is .Eq { mongoblood.columnar.sel_clear_all(mut sel) }
+                } else if op is .Eq {
+                    mongoblood.columnar.sel_and_not_with(mut sel, col.valid_bits.view_of())
+                } else if op is .Ne {
+                    mongoblood.columnar.sel_and_with(mut sel, col.valid_bits.view_of())
+                } else {
+                    mongoblood.columnar.sel_clear_all(mut sel)
+                }
+                return
+            }
+            col.mask_valid(mut sel)
+            match col.data {
+                .I64(enc) => {
+                    if value.as_i64() is .Some(t) { enc.filter(op, t, mut sel) }
+                    else if !(op is .Ne) { mongoblood.columnar.sel_clear_all(mut sel) }
+                }
+                .F64(enc) => {
+                    if value.as_f64() is .Some(t) { enc.filter(op, t, mut sel) }
+                    else if !(op is .Ne) { mongoblood.columnar.sel_clear_all(mut sel) }
+                }
+                .Str(enc) => {
+                    if value is .Str(t) {
+                        match op {
+                            .Eq => enc.filter_eq(t, false, mut sel)
+                            .Ne => enc.filter_eq(t, true, mut sel)
+                            _ => enc.filter_pred({ sb =>
+                                let c = std.bytes.cmp(sb, t)
+                                match op {
+                                    .Lt => c == .Less
+                                    .Le => c != .Greater
+                                    .Gt => c == .Greater
+                                    .Ge => c != .Less
+                                    _ => false
+                                }
+                            }, mut sel)
+                        }
+                    } else if !(op is .Ne) { mongoblood.columnar.sel_clear_all(mut sel) }
+                }
+                .Bool(enc) => {
+                    if value is .Bool(b) {
+                        match op {
+                            .Eq => enc.filter_eq(b, mut sel)
+                            .Ne => enc.filter_eq(!b, mut sel)
+                            _ => mongoblood.columnar.sel_clear_all(mut sel)
+                        }
+                    } else if !(op is .Ne) { mongoblood.columnar.sel_clear_all(mut sel) }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Zero-copy global SIMD aggregation on ONE cached granule (used by both 1T & 10-core parallel paths!).
+priv fn exec_cached_granule_global(
+    meta: F3bMeta,
+    all_cols: [Vec<Option<mongoblood.columnar.ColChunk>>],
+    col_slots: [u64],
+    gi: u64,
+    dv: bitmap.Roaring,
+    filter: mongoblood.mql.Filter,
+    accs: [mongoblood.mql.AccSpec],
+) -> Vec<mongoblood.mql.AccState> {
+    let states = Vec.with_capacity<mongoblood.mql.AccState>(accs.len())
+    for ai in 0..accs.len() { states.push(mongoblood.mql.AccState.new(accs[ai].op)) }
+    let gm = meta.granules[gi]
+    let sel = mongoblood.columnar.sel_all(gm.row_count)
+    eval_filter_cached_granule(meta, all_cols, col_slots, gi, gm.row_count, filter, mut sel.view_of_mut())
+    mask_dv_granule(dv, gm.row_start, gm.row_count, mut sel.view_of_mut())
+    let matched_cnt = mongoblood.columnar.simd_count_sel(sel.view_of())
+    if matched_cnt == 0u64 { return states }
+
+    for ai in 0..accs.len() {
+        let op = accs[ai].op
+        match op {
+            .Count => states[ai].count += matched_cnt
+            .Sum(f) | .Avg(f) => {
+                if meta.find_col(f) is .Some(ci) {
+                    let cslot = col_slots[ci]
+                    if cslot != std.u64.MAX {
+                        if all_cols[cslot][gi] is .Some(col) {
+                            let csel = sel.clone()
+                            col.mask_valid(mut csel.view_of_mut())
+                            match col.data {
+                                .I64(enc) => {
+                                    let (s, cnt_v) = enc.sum_masked(csel.view_of())
+                                    states[ai].count += cnt_v
+                                    states[ai].sum_i64 += s
+                                    states[ai].sum_f64 = states[ai].sum_f64 + s.to_f64()
+                                }
+                                .F64(enc) => {
+                                    let (s, cnt_v) = enc.sum_masked(csel.view_of())
+                                    states[ai].count += cnt_v
+                                    states[ai].is_float = true
+                                    states[ai].sum_f64 = states[ai].sum_f64 + s
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            .Min(f) | .Max(f) => {
+                if meta.find_col(f) is .Some(ci) {
+                    let cslot = col_slots[ci]
+                    if cslot != std.u64.MAX {
+                        if all_cols[cslot][gi] is .Some(col) {
+                            let csel = sel.clone()
+                            col.mask_valid(mut csel.view_of_mut())
+                            match col.data {
+                                .I64(enc) => {
+                                    let (has, mn, mx) = enc.minmax_masked(csel.view_of())
+                                    if has { states[ai].add_i64(op, mn); states[ai].add_i64(op, mx) }
+                                }
+                                .F64(enc) => {
+                                    let (has, mn, mx) = enc.minmax_masked(csel.view_of())
+                                    if has { states[ai].add_f64(op, mn); states[ai].add_f64(op, mx) }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    states
+}
+
+priv struct ZeroPartialGroup {
+    key_val: mongoblood.bson.Value
+    key_bytes: Vec<u8>
+    states: Vec<mongoblood.mql.AccState>
+}
+
+/// Zero-copy Dictionary Direct-Array GROUP BY on ONE cached granule (thread-safe for `par_map_dynamic`!).
+priv fn exec_cached_granule_grouped(
+    meta: F3bMeta,
+    all_cols: [Vec<Option<mongoblood.columnar.ColChunk>>],
+    col_slots: [u64],
+    gi: u64,
+    dv: bitmap.Roaring,
+    filter: mongoblood.mql.Filter,
+    group_field: str,
+    accs: [mongoblood.mql.AccSpec],
+) -> Vec<ZeroPartialGroup> {
+    let gm = meta.granules[gi]
+    let sel = mongoblood.columnar.sel_all(gm.row_count)
+    eval_filter_cached_granule(meta, all_cols, col_slots, gi, gm.row_count, filter, mut sel.view_of_mut())
+    mask_dv_granule(dv, gm.row_start, gm.row_count, mut sel.view_of_mut())
+    let sel_v = sel.view_of()
+    if !mongoblood.columnar.sel_any(sel_v) { return [] }
+
+    let .Some(gci) = meta.find_col(group_field) else { return [] }
+    let gslot = col_slots[gci]
+    if gslot == std.u64.MAX { return [] }
+    let .Some(gcol) = all_cols[gslot][gi] else { return [] }
+    let n_accs = accs.len()
+    let kb = std.bytes.Bytes.with_capacity(64u64)
+    let out: Vec<ZeroPartialGroup> = []
+
+    if gcol.all_valid && gcol.data is .Str(.Dict(dict)) {
+        let dl = dict.num_entries()
+        let g_cnt = Vec.filled<u64>(dl, 0u64)
+        let acc_i64 = Vec.with_capacity<Vec<i64>>(n_accs)
+        let acc_f64 = Vec.with_capacity<Vec<f64>>(n_accs)
+        for _ in 0..n_accs {
+            acc_i64.push(Vec.filled<i64>(dl, 0))
+            acc_f64.push(Vec.filled<f64>(dl, 0.0))
+        }
+        let words = mongoblood.columnar.bitset_words(gm.row_count)
+        let sel_rows: Vec<u32> = Vec.with_capacity<u32>(gm.row_count)
+        let sel_codes: Vec<u32> = Vec.with_capacity<u32>(gm.row_count)
+        match dict.codes {
+            .U8(cs) => {
+                let cv = cs.view_of()
+                for w in 0..words {
+                    let bits = sel_v[w]
+                    if bits == 0u64 { continue }
+                    let base = w * 64u64
+                    while bits != 0u64 {
+                        let tz = bits.trailing_zeros()
+                        bits &= bits - 1u64
+                        let r = base + tz
+                        if r < gm.row_count {
+                            let c = cv[r].to_u64()
+                            g_cnt[c] += 1u64
+                            sel_rows.push(r.to_u32())
+                            sel_codes.push(c.to_u32())
+                        }
+                    }
+                }
+            }
+            .U16(cs) => {
+                let cv = cs.view_of()
+                for w in 0..words {
+                    let bits = sel_v[w]
+                    if bits == 0u64 { continue }
+                    let base = w * 64u64
+                    while bits != 0u64 {
+                        let tz = bits.trailing_zeros()
+                        bits &= bits - 1u64
+                        let r = base + tz
+                        if r < gm.row_count {
+                            let c = cv[r].to_u64()
+                            g_cnt[c] += 1u64
+                            sel_rows.push(r.to_u32())
+                            sel_codes.push(c.to_u32())
+                        }
+                    }
+                }
+            }
+            .U32(cs) => {
+                let cv = cs.view_of()
+                for w in 0..words {
+                    let bits = sel_v[w]
+                    if bits == 0u64 { continue }
+                    let base = w * 64u64
+                    while bits != 0u64 {
+                        let tz = bits.trailing_zeros()
+                        bits &= bits - 1u64
+                        let r = base + tz
+                        if r < gm.row_count {
+                            let c = cv[r].to_u64()
+                            g_cnt[c] += 1u64
+                            sel_rows.push(r.to_u32())
+                            sel_codes.push(c.to_u32())
+                        }
+                    }
+                }
+            }
+        }
+        let n_sel = sel_rows.len()
+        for ai in 0..n_accs {
+            match accs[ai].op {
+                .Sum(f) | .Avg(f) => {
+                    if meta.find_col(f) is .Some(ci) {
+                        let cslot = col_slots[ci]
+                        if cslot != std.u64.MAX {
+                            if all_cols[cslot][gi] is .Some(col) {
+                                match col.data {
+                                    .I64(enc) => {
+                                        let dst = std.mem.take(mut acc_i64[ai])
+                                        for k in 0..n_sel {
+                                            let r = sel_rows[k].to_u64()
+                                            if col.is_valid(r) { dst[sel_codes[k].to_u64()] += enc.get(r) }
+                                        }
+                                        acc_i64[ai] = move dst
+                                    }
+                                    .F64(enc) => {
+                                        let dst = std.mem.take(mut acc_f64[ai])
+                                        for k in 0..n_sel {
+                                            let r = sel_rows[k].to_u64()
+                                            if col.is_valid(r) { dst[sel_codes[k].to_u64()] = dst[sel_codes[k].to_u64()] + enc.get(r) }
+                                        }
+                                        acc_f64[ai] = move dst
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for code in 0..dl {
+            let cnt = g_cnt[code]
+            if cnt == 0u64 { continue }
+            let ks = std.text.from_utf8_lossy(dict.entry_bytes(code))
+            let kv = mongoblood.bson.Value.Str(ks)
+            kb.clear()
+            mongoblood.bson.encode_canonical_key(kv, mut kb)
+            let st_row = Vec.with_capacity<mongoblood.mql.AccState>(n_accs)
+            for ai in 0..n_accs {
+                let st = mongoblood.mql.AccState.new(accs[ai].op)
+                match accs[ai].op {
+                    .Count => st.count = cnt
+                    .Sum(f) | .Avg(f) => {
+                        if meta.find_col(f) is .Some(ci) {
+                            let cslot = col_slots[ci]
+                            if cslot != std.u64.MAX {
+                                if all_cols[cslot][gi] is .Some(col) {
+                                    match col.data {
+                                        .I64(_) => {
+                                            let s = acc_i64[ai][code]
+                                            st.count = cnt; st.sum_i64 = s; st.sum_f64 = s.to_f64()
+                                        }
+                                        .F64(_) => {
+                                            let s = acc_f64[ai][code]
+                                            st.count = cnt; st.is_float = true; st.sum_f64 = s
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                st_row.push(move st)
+            }
+            out.push(ZeroPartialGroup { key_val: kv, key_bytes: kb.view_of().to_vec(), states: move st_row })
+        }
+    }
+    out
+}
+
+priv fn merge_zero_partials(
+    accs: [mongoblood.mql.AccSpec],
+    move partials: Vec<ZeroPartialGroup>,
+    mut groups_map: std.SecureMap<Vec<u8>, u64>,
+    mut group_keys: Vec<mongoblood.bson.Value>,
+    mut group_states: Vec<Vec<mongoblood.mql.AccState>>,
+) {
+    for p in move partials {
+        match groups_map.index_of_slice_opt(p.key_bytes.view_of()) {
+            .Some(si) => {
+                let idx = groups_map.values_view()[si]
+                for ai in 0..accs.len() {
+                    group_states[idx][ai].merge(accs[ai].op, p.states[ai])
+                }
+            }
+            .None => {
+                let idx = group_keys.len()
+                groups_map.insert(p.key_bytes.clone(), idx)
+                group_keys.push(p.key_val)
+                group_states.push(p.states)
+            }
+        }
+    }
+}
+
+/// Execute an analytical MQL aggregation pipeline directly over `ObjectStore` (S3/GCS) with
+/// ZERO data copy, segment bounds pruning, Firebolt sparse pruning, Zone Map/Bloom pruning,
+/// **column-major coalesced HTTP Range GETs**, and cached zero-copy decoded chunks!
+pub fn ZeroReader.aggregate(
+    mut r: ZeroReader,
+    stages: [mongoblood.mql.Stage],
+    limits: mongoblood.mql.QueryLimits = mongoblood.mql.QueryLimits {},
+) -> (Vec<mongoblood.bson.Document>, ZeroQueryReport) needs { mongoblood.lakehouse.ObjectStore } fails { ZeroError } {
+    r.aggregate_impl(stages, limits, false)?
+}
+
+/// Multi-core work-stealing parallel disaggregated OLAP query (`PoolTasks`)!
+/// Fetches missing column stripes via coalesced Range GETs, then executes all surviving
+/// granules in parallel across every CPU core with zero `ColChunk` cloning!
+pub fn ZeroReader.aggregate_parallel(
+    mut r: ZeroReader,
+    stages: [mongoblood.mql.Stage],
+    limits: mongoblood.mql.QueryLimits = mongoblood.mql.QueryLimits {},
+) -> (Vec<mongoblood.bson.Document>, ZeroQueryReport) needs { mongoblood.lakehouse.ObjectStore, std.tasks.Tasks } fails { ZeroError } {
+    let t0 = std.perf.now_ns()
+    let (pushed_filter, rest) = mongoblood.mql.optimize_pipeline(stages)
+    let rep = ZeroQueryReport { segments_total: r.manifest.segments.len() }
+    for si in 0..r.manifest.segments.len() {
+        rep.total_storage_bytes += r.manifest.segments[si].file_size
+    }
+    if rest.is_empty() || !(rest[0u64] is .Group { .. }) {
+        fail .Mql { msg: r"ZeroReader.aggregate currently accelerates leading [$match] + $group [+ $sort/$limit] pipelines" }
+    }
+    let .Group { key, accs } = rest[0u64] else { fail .Mql { msg: r"expected $group stage" } }
+
+    let needed_names: Vec<str> = []
+    collect_filter_cols(pushed_filter, mut needed_names)
+    collect_acc_cols(accs.view_of(), mut needed_names)
+    if key is .Field(gf) { add_unique_col(mut needed_names, gf) }
+
+    let global_states = Vec.with_capacity<mongoblood.mql.AccState>(accs.len())
+    for ai in 0..accs.len() { global_states.push(mongoblood.mql.AccState.new(accs[ai].op)) }
+    let groups_map: std.SecureMap<Vec<u8>, u64> = std.SecureMap.with_key<Vec<u8>, u64>(r.hash_key)
+    let group_keys: Vec<mongoblood.bson.Value> = []
+    let group_states: Vec<Vec<mongoblood.mql.AccState>> = []
+
+    let l0_override_keys: Vec<Vec<u8>> = if !r.l0_docs.is_empty() || !r.l0_tombstones.is_empty() {
+        let ks = r.l0_docs.keys()
+        let tks = r.l0_tombstones.keys()
+        for k in move tks { ks.push(move k) }
+        ks
+    } else { [] }
+
+    for si in 0..r.manifest.segments.len() {
+        let seg = r.manifest.segments[si].clone()
+        if !segment_bounds_can_match(seg.column_bounds.view_of(), pushed_filter) {
+            rep.segments_pruned_bounds += 1u64
+            continue
+        }
+        let mslot = r.ensure_meta(seg)?
+        let meta = r.cached_metas.values_view()[mslot].clone()
+        let nc = meta.schema.len()
+        if nc > rep.cols_total { rep.cols_total = nc }
+
+        let needed_cis: Vec<u64> = []
+        for ni in 0..needed_names.len() {
+            if meta.find_col(needed_names[ni]) is .Some(ci) { needed_cis.push(ci) }
+        }
+        if needed_cis.len() > rep.cols_projected { rep.cols_projected = needed_cis.len() }
+
+        let dv = match r.get_or_load_dv(seg.dv_path)? {
+            .Some(d) => d
+            .None => bitmap.Roaring.new()
+        }
+        if !l0_override_keys.is_empty() {
+            let islot = r.ensure_id_index(seg)?
+            let id_idx = r.cached_id_idxs.values_view()[islot]
+            for ki in 0..l0_override_keys.len() {
+                if id_idx.find_entry(l0_override_keys[ki].view_of()) is .Some(ent) {
+                    let _ = dv.insert(ent.row_id)
+                }
+            }
+        }
+
+        // 1. Prune granules via Sparse Index + Zone Maps + Blooms BEFORE any Range GET!
+        let ng = meta.granules.len()
+        rep.granules_total += ng
+        let (g0, g1) = prune_f3b_sparse(meta, pushed_filter)
+        rep.granules_pruned_sparse += ng - (g1 - g0)
+        let surviving: Vec<u64> = []
+        for gi in g0..g1 {
+            let (can, by_bl) = f3b_granule_can_match(meta, meta.granules[gi], pushed_filter)
+            if !can {
+                if by_bl { rep.granules_pruned_bloom += 1u64 }
+                else { rep.granules_pruned_zonemap += 1u64 }
+                continue
+            }
+            surviving.push(gi)
+        }
+        if surviving.is_empty() { continue }
+        rep.granules_scanned += surviving.len()
+
+        // 2. Fetch ALL missing chunks per projected column via COALESCED Range GETs (1 GET per column stripe!)
+        let col_slots = Vec.filled<u64>(nc, std.u64.MAX)
+        for k in 0..needed_cis.len() {
+            let ci = needed_cis[k]
+            let (cslot, gets, ccnt, bcnt) = r.ensure_col_granules(seg.f3b_path, meta, ci, surviving.view_of())?
+            col_slots[ci] = cslot
+            rep.range_gets_issued += gets
+            rep.chunks_fetched += ccnt
+            rep.bytes_fetched += bcnt
+        }
+
+        // 3. Execute all surviving granules IN PARALLEL across all CPU cores with ZERO chunk clones!
+        let all_cols = r.cached_cols.values_view()
+        let slots_v = col_slots.view_of()
+        match key {
+            .Null => {
+                let partials: Vec<Vec<mongoblood.mql.AccState>> = std.tasks.par_map_dynamic(surviving.view_of(), 2u64) { gi =>
+                    exec_cached_granule_global(meta, all_cols, slots_v, gi, dv, pushed_filter, accs.view_of())
+                }
+                for pi in 0..partials.len() {
+                    for ai in 0..accs.len() { global_states[ai].merge(accs[ai].op, partials[pi][ai]) }
+                }
+            }
+            .Field(gf) => {
+                let partials: Vec<Vec<ZeroPartialGroup>> = std.tasks.par_map_dynamic(surviving.view_of(), 2u64) { gi =>
+                    exec_cached_granule_grouped(meta, all_cols, slots_v, gi, dv, pushed_filter, gf, accs.view_of())
+                }
+                for pvec in move partials {
+                    merge_zero_partials(accs.view_of(), move pvec, mut groups_map, mut group_keys, mut group_states)
+                }
+                if group_keys.len() > limits.max_groups {
+                    fail .Mql { msg: "group cardinality exceeded max_groups (${limits.max_groups})" }
+                }
+            }
+            .Compound(_) => fail .Mql { msg: r"compound $group _id not supported in ZeroReader yet" }
+        }
+    }
+
+    r.finish_aggregate_with_l0(pushed_filter, key, accs.view_of(), rest.view_of(), mut global_states, mut groups_map, mut group_keys, mut group_states, mut rep, t0)
+}
+
+priv fn ZeroReader.aggregate_impl(
+    mut r: ZeroReader,
+    stages: [mongoblood.mql.Stage],
+    limits: mongoblood.mql.QueryLimits,
+    _unused: bool,
+) -> (Vec<mongoblood.bson.Document>, ZeroQueryReport) needs { mongoblood.lakehouse.ObjectStore } fails { ZeroError } {
+    let t0 = std.perf.now_ns()
+    let (pushed_filter, rest) = mongoblood.mql.optimize_pipeline(stages)
+    let rep = ZeroQueryReport { segments_total: r.manifest.segments.len() }
+    for si in 0..r.manifest.segments.len() {
+        rep.total_storage_bytes += r.manifest.segments[si].file_size
+    }
+
+    if rest.is_empty() || !(rest[0u64] is .Group { .. }) {
+        fail .Mql { msg: r"ZeroReader.aggregate currently accelerates leading [$match] + $group [+ $sort/$limit] pipelines" }
+    }
+    let .Group { key, accs } = rest[0u64] else {
+        fail .Mql { msg: r"expected $group stage" }
+    }
+
+    let needed_names: Vec<str> = []
+    collect_filter_cols(pushed_filter, mut needed_names)
+    collect_acc_cols(accs.view_of(), mut needed_names)
+    if key is .Field(gf) { add_unique_col(mut needed_names, gf) }
+
+    let global_states = Vec.with_capacity<mongoblood.mql.AccState>(accs.len())
+    for ai in 0..accs.len() { global_states.push(mongoblood.mql.AccState.new(accs[ai].op)) }
+    let groups_map: std.SecureMap<Vec<u8>, u64> = std.SecureMap.with_key<Vec<u8>, u64>(r.hash_key)
+    let group_keys: Vec<mongoblood.bson.Value> = []
+    let group_states: Vec<Vec<mongoblood.mql.AccState>> = []
+
+    let l0_override_keys: Vec<Vec<u8>> = if !r.l0_docs.is_empty() || !r.l0_tombstones.is_empty() {
+        let ks = r.l0_docs.keys()
+        let tks = r.l0_tombstones.keys()
+        for k in move tks { ks.push(move k) }
+        ks
+    } else { [] }
+
+    for si in 0..r.manifest.segments.len() {
+        let seg = r.manifest.segments[si].clone()
+        if !segment_bounds_can_match(seg.column_bounds.view_of(), pushed_filter) {
+            rep.segments_pruned_bounds += 1u64
+            continue
+        }
+        let mslot = r.ensure_meta(seg)?
+        let meta = r.cached_metas.values_view()[mslot].clone()
+        let nc = meta.schema.len()
+        if nc > rep.cols_total { rep.cols_total = nc }
+
+        let needed_cis: Vec<u64> = []
+        for ni in 0..needed_names.len() {
+            if meta.find_col(needed_names[ni]) is .Some(ci) { needed_cis.push(ci) }
+        }
+        if needed_cis.len() > rep.cols_projected { rep.cols_projected = needed_cis.len() }
+
+        let dv = match r.get_or_load_dv(seg.dv_path)? {
+            .Some(d) => d
+            .None => bitmap.Roaring.new()
+        }
+        if !l0_override_keys.is_empty() {
+            let islot = r.ensure_id_index(seg)?
+            let id_idx = r.cached_id_idxs.values_view()[islot]
+            for ki in 0..l0_override_keys.len() {
+                if id_idx.find_entry(l0_override_keys[ki].view_of()) is .Some(ent) {
+                    let _ = dv.insert(ent.row_id)
+                }
+            }
+        }
+
+        let ng = meta.granules.len()
+        rep.granules_total += ng
+        let (g0, g1) = prune_f3b_sparse(meta, pushed_filter)
+        rep.granules_pruned_sparse += ng - (g1 - g0)
+        let surviving: Vec<u64> = []
+        for gi in g0..g1 {
+            let (can, by_bl) = f3b_granule_can_match(meta, meta.granules[gi], pushed_filter)
+            if !can {
+                if by_bl { rep.granules_pruned_bloom += 1u64 }
+                else { rep.granules_pruned_zonemap += 1u64 }
+                continue
+            }
+            surviving.push(gi)
+        }
+        if surviving.is_empty() { continue }
+        rep.granules_scanned += surviving.len()
+
+        // Coalesced column-major Range GETs!
+        let col_slots = Vec.filled<u64>(nc, std.u64.MAX)
+        for k in 0..needed_cis.len() {
+            let ci = needed_cis[k]
+            let (cslot, gets, ccnt, bcnt) = r.ensure_col_granules(seg.f3b_path, meta, ci, surviving.view_of())?
+            col_slots[ci] = cslot
+            rep.range_gets_issued += gets
+            rep.chunks_fetched += ccnt
+            rep.bytes_fetched += bcnt
+        }
+
+        let all_cols = r.cached_cols.values_view()
+        let slots_v = col_slots.view_of()
+        for idx_s in 0..surviving.len() {
+            let gi = surviving[idx_s]
+            match key {
+                .Null => {
+                    let gs = exec_cached_granule_global(meta, all_cols, slots_v, gi, dv, pushed_filter, accs.view_of())
+                    for ai in 0..accs.len() { global_states[ai].merge(accs[ai].op, gs[ai]) }
+                }
+                .Field(gf) => {
+                    let ps = exec_cached_granule_grouped(meta, all_cols, slots_v, gi, dv, pushed_filter, gf, accs.view_of())
+                    merge_zero_partials(accs.view_of(), move ps, mut groups_map, mut group_keys, mut group_states)
+                    if group_keys.len() > limits.max_groups {
+                        fail .Mql { msg: "group cardinality exceeded max_groups (${limits.max_groups})" }
+                    }
+                }
+                .Compound(_) => fail .Mql { msg: r"compound $group _id not supported in ZeroReader yet" }
+            }
+        }
+    }
+
+    r.finish_aggregate_with_l0(pushed_filter, key, accs.view_of(), rest.view_of(), mut global_states, mut groups_map, mut group_keys, mut group_states, mut rep, t0)
+}
+
+priv fn ZeroReader.finish_aggregate_with_l0(
+    r: ZeroReader,
+    pushed_filter: mongoblood.mql.Filter,
+    key: mongoblood.mql.GroupKey,
+    accs: [mongoblood.mql.AccSpec],
+    rest: [mongoblood.mql.Stage],
+    mut global_states: Vec<mongoblood.mql.AccState>,
+    mut groups_map: std.SecureMap<Vec<u8>, u64>,
+    mut group_keys: Vec<mongoblood.bson.Value>,
+    mut group_states: Vec<Vec<mongoblood.mql.AccState>>,
+    mut rep: ZeroQueryReport,
+    t0: u64,
+) -> (Vec<mongoblood.bson.Document>, ZeroQueryReport) {
+
+    // 3. Fold uncompacted L0 WAL live documents (real-time HTAP!)
+    let l0_vals = r.l0_docs.values_view()
+    if !l0_vals.is_empty() {
+        let rcache = mongoblood.mql.RegexCache.from_filter(pushed_filter, r.hash_key)
+        let kb = std.bytes.Bytes.with_capacity(64u64)
+        for i in 0..l0_vals.len() {
+            let raw = l0_vals[i].view_of()
+            rep.l0_wal_rows_scanned += 1u64
+            if !mongoblood.mql.eval_filter_raw_bson_cached(pushed_filter, raw, rcache) { continue }
+            match key {
+                .Null => {
+                    for ai in 0..accs.len() {
+                        let op = accs[ai].op
+                        match op {
+                            .Count => global_states[ai].count += 1u64
+                            .Sum(f) | .Avg(f) | .Min(f) | .Max(f) => {
+                                if mongoblood.bson.find_path_raw(raw, f) is .Some(rf) {
+                                    if (try mongoblood.bson.decode_value_raw(raw, rf)) is .Ok(v) {
+                                        global_states[ai].add_value(op, v)
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                .Field(gf) => {
+                    let kv: mongoblood.bson.Value = match mongoblood.bson.find_path_raw(raw, gf) {
+                        .Some(rf) => mongoblood.bson.decode_value_raw(raw, rf) catch { _ => .Null }
+                        .None => .Null
+                    }
+                    kb.clear()
+                    mongoblood.bson.encode_canonical_key(kv, mut kb)
+                    let gi_idx: u64 = match groups_map.index_of_slice_opt(kb.view_of()) {
+                        .Some(si) => groups_map.values_view()[si]
+                        .None => {
+                            let idx = group_keys.len()
+                            let row_st = Vec.with_capacity<mongoblood.mql.AccState>(accs.len())
+                            for ai in 0..accs.len() { row_st.push(mongoblood.mql.AccState.new(accs[ai].op)) }
+                            groups_map.insert(kb.view_of().to_vec(), idx)
+                            group_keys.push(kv)
+                            group_states.push(move row_st)
+                            idx
+                        }
+                    }
+                    for ai in 0..accs.len() {
+                        let op = accs[ai].op
+                        match op {
+                            .Count => group_states[gi_idx][ai].count += 1u64
+                            .Sum(f) | .Avg(f) | .Min(f) | .Max(f) => {
+                                if mongoblood.bson.find_path_raw(raw, f) is .Some(rf) {
+                                    if (try mongoblood.bson.decode_value_raw(raw, rf)) is .Ok(v) {
+                                        group_states[gi_idx][ai].add_value(op, v)
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                .Compound(_) => {}
+            }
+        }
+    }
+
+    // 4. Finalize output documents + apply trailing `$sort` / `$limit`!
+    let docs: Vec<mongoblood.bson.Document> = []
+    match key {
+        .Null => {
+            let d = mongoblood.bson.Document.new()
+            d.push("_id", .Null)
+            for ai in 0..accs.len() { d.push(accs[ai].out_name, global_states[ai].finalize(accs[ai].op)) }
+            docs.push(move d)
+        }
+        .Field(_) => {
+            for i in 0..group_keys.len() {
+                let d = mongoblood.bson.Document.with_capacity(1u64 + accs.len())
+                d.push("_id", group_keys[i].clone())
+                for ai in 0..accs.len() { d.push(accs[ai].out_name, group_states[i][ai].finalize(accs[ai].op)) }
+                docs.push(move d)
+            }
+        }
+        .Compound(_) => {}
+    }
+
+    // Apply trailing `$sort` / `$limit` stages
+    for si in 1u64..rest.len() {
+        match rest[si] {
+            .Sort(keys) => {
+                docs.sort_by { a, b =>
+                    for i in 0..keys.len() {
+                        let va = a.get_path_cloned(keys[i].field) ?? .Null
+                        let vb = b.get_path_cloned(keys[i].field) ?? .Null
+                        let c = mongoblood.bson.cmp_value(va, vb)
+                        if c != .Equal {
+                            return if keys[i].ascending { c } else {
+                                match c { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+                            }
+                        }
+                    }
+                    .Equal
+                }
+            }
+            .Limit(n) => {
+                if n < docs.len() {
+                    let trimmed = Vec.with_capacity<mongoblood.bson.Document>(n)
+                    for d in move docs {
+                        if trimmed.len() >= n { break }
+                        trimmed.push(move d)
+                    }
+                    docs = move trimmed
+                }
+            }
+            _ => {}
+        }
+    }
+
+    rep.result_rows = docs.len()
+    rep.elapsed_ns = std.perf.now_ns() - t0
+    (docs, rep)
+}

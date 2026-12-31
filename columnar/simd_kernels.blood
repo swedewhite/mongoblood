@@ -1,0 +1,1146 @@
+/// SIMD-Vectorized Analytical Kernels (`std.simd`) for MongoBlood.
+///
+/// Key optimizations:
+/// - Dense 64-row-per-u64 selection bitsets (8 KiB fits 64K rows completely inside L1 cache).
+/// - Signed `i64` SIMD comparisons via order-preserving sign-bit flip bijection onto `simd<u64, 4>`.
+/// - 32-lanes-per-instruction `simd<u8, 32>` dictionary code filtering (2 loads = full 64-row word!).
+/// - 3-tier masked aggregation (skip zero word / full-word unrolled SIMD / branchless sparse TZCNT).
+/// - Pure Blood, zero unsafe, zero FFI.
+namespace mongoblood.columnar
+
+pub const SIGN_BIT_U64: u64 = 0x8000_0000_0000_0000u64
+
+@derive(Copy, Eq, Show)
+pub enum CmpOp {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+/// Number of `u64` words required to hold `n` selection bits.
+@inline(always)
+@overflow(wrap)
+pub fn bitset_words(n: u64) -> u64 {
+    (n + 63u64) >> 6u64
+}
+
+/// Allocate a selection bitset with all `n` rows initially selected (trailing bits beyond `n` zeroed).
+pub fn sel_all(n: u64) -> Vec<u64> {
+    let words = bitset_words(n)
+    let sel = Vec.filled<u64>(words, std.u64.MAX)
+    let rem = n & 63u64
+    if rem != 0u64 && words > 0u64 {
+        sel[words - 1u64] = (1u64 << rem) - 1u64
+    }
+    sel
+}
+
+/// Allocate an empty (all-zero) selection bitset for `n` rows.
+pub fn sel_none(n: u64) -> Vec<u64> {
+    Vec.filled<u64>(bitset_words(n), 0u64)
+}
+
+/// Reset an existing selection bitset to all `n` rows selected (reuses capacity, zero alloc!).
+pub fn sel_reset_all(mut sel: Vec<u64>, n: u64) {
+    let words = bitset_words(n)
+    sel.clear()
+    for _ in 0..words {
+        sel.push(std.u64.MAX)
+    }
+    let rem = n & 63u64
+    if rem != 0u64 && words > 0u64 {
+        sel[words - 1u64] = (1u64 << rem) - 1u64
+    }
+}
+
+/// Clear all bits in selection bitset `sel`.
+pub fn sel_clear_all(mut sel: [u64]) {
+    for i in 0..sel.len() {
+        sel[i] = 0u64
+    }
+}
+
+/// In-place bitwise AND: `dst &= mask`.
+@overflow(wrap)
+pub fn sel_and_with(mut dst: [u64], mask: [u64]) {
+    let n = std.num.min(dst.len(), mask.len())
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let a = std.simd.u64x4.load_slice(dst, i)
+        let b = std.simd.u64x4.load_slice(mask, i)
+        std.simd.u64x4.store_slice(a & b, mut dst, i)
+        i += 4u64
+    }
+    while i < n {
+        dst[i] &= mask[i]
+        i += 1u64
+    }
+}
+
+/// In-place bitwise OR: `dst |= mask`.
+@overflow(wrap)
+pub fn sel_or_with(mut dst: [u64], mask: [u64]) {
+    let n = std.num.min(dst.len(), mask.len())
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let a = std.simd.u64x4.load_slice(dst, i)
+        let b = std.simd.u64x4.load_slice(mask, i)
+        std.simd.u64x4.store_slice(a | b, mut dst, i)
+        i += 4u64
+    }
+    while i < n {
+        dst[i] |= mask[i]
+        i += 1u64
+    }
+}
+
+/// In-place bitwise AND-NOT: `dst &= ~mask` (used for null masks and HTAP tombstone removal).
+@overflow(wrap)
+pub fn sel_and_not_with(mut dst: [u64], mask: [u64]) {
+    let n = std.num.min(dst.len(), mask.len())
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let a = std.simd.u64x4.load_slice(dst, i)
+        let b = std.simd.u64x4.load_slice(mask, i)
+        std.simd.u64x4.store_slice(a & ~b, mut dst, i)
+        i += 4u64
+    }
+    while i < n {
+        dst[i] &= ~mask[i]
+        i += 1u64
+    }
+}
+
+/// SIMD popcount over a selection bitset (`u64x4.popcount` = 256 rows per instruction!).
+@overflow(wrap)
+pub fn simd_count_sel(sel: [u64]) -> u64 {
+    let n = sel.len()
+    let i: u64 = 0u64
+    let vacc = std.simd.u64x4.splat(0u64)
+    while i + 4u64 <= n {
+        let v = std.simd.u64x4.load_slice(sel, i)
+        vacc = std.simd.u64x4.wrapping_add(vacc, std.simd.u64x4.popcount(v))
+        i += 4u64
+    }
+    let total = std.simd.u64x4.reduce_add(vacc)
+    while i < n {
+        total += sel[i].popcount()
+        i += 1u64
+    }
+    total
+}
+
+/// Test whether any bit is set in `sel`.
+pub fn sel_any(sel: [u64]) -> bool {
+    for i in 0..sel.len() {
+        if sel[i] != 0u64 { return true }
+    }
+    false
+}
+
+/// Scalar `i64` comparison helper.
+@inline(always)
+pub fn eval_cmp_i64(v: i64, op: CmpOp, target: i64) -> bool {
+    match op {
+        .Eq => v == target
+        .Ne => v != target
+        .Lt => v < target
+        .Le => v <= target
+        .Gt => v > target
+        .Ge => v >= target
+    }
+}
+
+/// Scalar `u64` comparison helper.
+@inline(always)
+pub fn eval_cmp_u64(v: u64, op: CmpOp, target: u64) -> bool {
+    match op {
+        .Eq => v == target
+        .Ne => v != target
+        .Lt => v < target
+        .Le => v <= target
+        .Gt => v > target
+        .Ge => v >= target
+    }
+}
+
+/// Scalar `f64` comparison helper.
+@inline(always)
+pub fn eval_cmp_f64(v: f64, op: CmpOp, target: f64) -> bool {
+    match op {
+        .Eq => v == target
+        .Ne => v != target
+        .Lt => v < target
+        .Le => v <= target
+        .Gt => v > target
+        .Ge => v >= target
+    }
+}
+
+// ============================================================================
+// SIMD Unsigned `u64` Filter (and Signed `i64` via sign-bit bijection!)
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn cmp_u64x4(v: simd<u64, 4>, op: CmpOp, tv: simd<u64, 4>) -> simd<bool, 4> {
+    match op {
+        .Eq => v == tv
+        .Ne => v != tv
+        .Lt => v < tv
+        .Le => v <= tv
+        .Gt => v > tv
+        .Ge => v >= tv
+    }
+}
+
+/// Vectorized filter over an unsigned `u64` slice, ANDing results into `sel`.
+/// Processes 16 `u64` elements per loop step (4x `u64x4`) and skips dead 64-row words.
+@overflow(wrap)
+pub fn simd_filter_u64(vals: [u64], op: CmpOp, target: u64, mut sel: [u64]) {
+    let n = vals.len()
+    let words = bitset_words(n)
+    let tv = std.simd.u64x4.splat(target)
+    for w in 0..words {
+        let sm = sel[w]
+        if sm == 0u64 { continue }
+        let base = w * 64u64
+        let rem = n - base
+        if rem >= 64u64 {
+            let mask: u64 = 0u64
+            let k: u64 = 0u64
+            while k < 64u64 {
+                let m0 = cmp_u64x4(std.simd.u64x4.load_slice(vals, base + k), op, tv).bitmask().to_u64()
+                let m1 = cmp_u64x4(std.simd.u64x4.load_slice(vals, base + k + 4u64), op, tv).bitmask().to_u64()
+                let m2 = cmp_u64x4(std.simd.u64x4.load_slice(vals, base + k + 8u64), op, tv).bitmask().to_u64()
+                let m3 = cmp_u64x4(std.simd.u64x4.load_slice(vals, base + k + 12u64), op, tv).bitmask().to_u64()
+                mask |= (m0 | (m1 << 4u64) | (m2 << 8u64) | (m3 << 12u64)) << k
+                k += 16u64
+            }
+            sel[w] = sm & mask
+        } else {
+            let mask: u64 = 0u64
+            let bits = sm
+            while bits != 0u64 {
+                let tz = bits.trailing_zeros()
+                bits &= bits - 1u64
+                if base + tz < n && eval_cmp_u64(vals[base + tz], op, target) {
+                    mask |= 1u64 << tz
+                }
+            }
+            sel[w] = mask
+        }
+    }
+}
+
+/// Vectorized signed `i64` filter over a sign-bit-flipped `u64` view (or direct `i64` slice).
+/// When `vals_ordered_u64` is already stored as `x ^ SIGN_BIT_U64`, runs pure `u64x4` SIMD!
+pub fn simd_filter_i64_ordered(vals_ordered_u64: [u64], op: CmpOp, target: i64, mut sel: [u64]) {
+    simd_filter_u64(vals_ordered_u64, op, target.to_u64() ^ SIGN_BIT_U64, mut sel)
+}
+
+/// Vectorized fused range filter `lo <= val <= hi` on sign-bit-flipped `u64` values (single pass!).
+@overflow(wrap)
+pub fn simd_filter_between_u64(vals: [u64], lo: u64, hi: u64, mut sel: [u64]) {
+    let n = vals.len()
+    let words = bitset_words(n)
+    let vlo = std.simd.u64x4.splat(lo)
+    let vhi = std.simd.u64x4.splat(hi)
+    for w in 0..words {
+        let sm = sel[w]
+        if sm == 0u64 { continue }
+        let base = w * 64u64
+        if n - base >= 64u64 {
+            let mask: u64 = 0u64
+            let k: u64 = 0u64
+            while k < 64u64 {
+                let x0 = std.simd.u64x4.load_slice(vals, base + k)
+                let x1 = std.simd.u64x4.load_slice(vals, base + k + 4u64)
+                let x2 = std.simd.u64x4.load_slice(vals, base + k + 8u64)
+                let x3 = std.simd.u64x4.load_slice(vals, base + k + 12u64)
+                let m0 = ((x0 >= vlo) & (x0 <= vhi)).bitmask().to_u64()
+                let m1 = ((x1 >= vlo) & (x1 <= vhi)).bitmask().to_u64()
+                let m2 = ((x2 >= vlo) & (x2 <= vhi)).bitmask().to_u64()
+                let m3 = ((x3 >= vlo) & (x3 <= vhi)).bitmask().to_u64()
+                mask |= (m0 | (m1 << 4u64) | (m2 << 8u64) | (m3 << 12u64)) << k
+                k += 16u64
+            }
+            sel[w] = sm & mask
+        } else {
+            let mask: u64 = 0u64
+            let bits = sm
+            while bits != 0u64 {
+                let tz = bits.trailing_zeros()
+                bits &= bits - 1u64
+                if base + tz < n {
+                    let v = vals[base + tz]
+                    if v >= lo && v <= hi { mask |= 1u64 << tz }
+                }
+            }
+            sel[w] = mask
+        }
+    }
+}
+
+/// Vectorized filter directly over a plain `[i64]` slice using `u64x4` via sign-bit flip.
+@overflow(wrap)
+pub fn simd_filter_i64(vals: [i64], op: CmpOp, target: i64, mut sel: [u64]) {
+    let n = vals.len()
+    let words = bitset_words(n)
+    let sign = std.simd.u64x4.splat(SIGN_BIT_U64)
+    let tv = std.simd.u64x4.splat(target.to_u64() ^ SIGN_BIT_U64)
+    for w in 0..words {
+        let sm = sel[w]
+        if sm == 0u64 { continue }
+        let base = w * 64u64
+        if n - base >= 64u64 {
+            let mask: u64 = 0u64
+            let k: u64 = 0u64
+            while k < 64u64 {
+                let x0 = std.simd.u64x4.from_array([
+                    vals[base + k].to_u64(),
+                    vals[base + k + 1u64].to_u64(),
+                    vals[base + k + 2u64].to_u64(),
+                    vals[base + k + 3u64].to_u64(),
+                ]) ^ sign
+                let x1 = std.simd.u64x4.from_array([
+                    vals[base + k + 4u64].to_u64(),
+                    vals[base + k + 5u64].to_u64(),
+                    vals[base + k + 6u64].to_u64(),
+                    vals[base + k + 7u64].to_u64(),
+                ]) ^ sign
+                let m0 = cmp_u64x4(x0, op, tv).bitmask().to_u64()
+                let m1 = cmp_u64x4(x1, op, tv).bitmask().to_u64()
+                mask |= (m0 | (m1 << 4u64)) << k
+                k += 8u64
+            }
+            sel[w] = sm & mask
+        } else {
+            let mask: u64 = 0u64
+            let bits = sm
+            while bits != 0u64 {
+                let tz = bits.trailing_zeros()
+                bits &= bits - 1u64
+                if base + tz < n && eval_cmp_i64(vals[base + tz], op, target) {
+                    mask |= 1u64 << tz
+                }
+            }
+            sel[w] = mask
+        }
+    }
+}
+
+// ============================================================================
+// SIMD `f64` Filter (`f64x4` 4x unrolled = 16 doubles per step)
+// ============================================================================
+
+@inline(always)
+priv fn cmp_f64x4(v: simd<f64, 4>, op: CmpOp, tv: simd<f64, 4>) -> simd<bool, 4> {
+    match op {
+        .Eq => v == tv
+        .Ne => v != tv
+        .Lt => v < tv
+        .Le => v <= tv
+        .Gt => v > tv
+        .Ge => v >= tv
+    }
+}
+
+@overflow(wrap)
+pub fn simd_filter_f64(vals: [f64], op: CmpOp, target: f64, mut sel: [u64]) {
+    let n = vals.len()
+    let words = bitset_words(n)
+    let tv = std.simd.f64x4.splat(target)
+    for w in 0..words {
+        let sm = sel[w]
+        if sm == 0u64 { continue }
+        let base = w * 64u64
+        if n - base >= 64u64 {
+            let mask: u64 = 0u64
+            let k: u64 = 0u64
+            while k < 64u64 {
+                let m0 = cmp_f64x4(std.simd.f64x4.load_slice(vals, base + k), op, tv).bitmask().to_u64()
+                let m1 = cmp_f64x4(std.simd.f64x4.load_slice(vals, base + k + 4u64), op, tv).bitmask().to_u64()
+                let m2 = cmp_f64x4(std.simd.f64x4.load_slice(vals, base + k + 8u64), op, tv).bitmask().to_u64()
+                let m3 = cmp_f64x4(std.simd.f64x4.load_slice(vals, base + k + 12u64), op, tv).bitmask().to_u64()
+                mask |= (m0 | (m1 << 4u64) | (m2 << 8u64) | (m3 << 12u64)) << k
+                k += 16u64
+            }
+            sel[w] = sm & mask
+        } else {
+            let mask: u64 = 0u64
+            let bits = sm
+            while bits != 0u64 {
+                let tz = bits.trailing_zeros()
+                bits &= bits - 1u64
+                if base + tz < n && eval_cmp_f64(vals[base + tz], op, target) {
+                    mask |= 1u64 << tz
+                }
+            }
+            sel[w] = mask
+        }
+    }
+}
+
+// ============================================================================
+// SIMD `u8` / `u16` / `u32` Dictionary-Code Filters (32 lanes/instruction!)
+// ============================================================================
+
+/// Ultra-fast 32-lane `u8x32` SIMD equality filter on compact 1-byte dictionary codes!
+/// Two SIMD loads produce a full 64-row selection word!
+@inline(always)
+@overflow(wrap)
+pub fn simd_filter_u8_eq(codes: [u8], target: u8, negate: bool, mut sel: [u64]) {
+    let n = codes.len()
+    let words = bitset_words(n)
+    let tv = std.simd.u8x32.splat(target)
+    for w in 0..words {
+        let sm = sel[w]
+        if sm == 0u64 { continue }
+        let base = w * 64u64
+        if n - base >= 64u64 {
+            let v0 = std.simd.u8x32.load_slice(codes, base)
+            let v1 = std.simd.u8x32.load_slice(codes, base + 32u64)
+            let m0 = (v0 == tv).bitmask().to_u64()
+            let m1 = (v1 == tv).bitmask().to_u64()
+            let m = m0 | (m1 << 32u64)
+            sel[w] = if negate { sm & ~m } else { sm & m }
+        } else {
+            let mask: u64 = 0u64
+            let bits = sm
+            while bits != 0u64 {
+                let tz = bits.trailing_zeros()
+                bits &= bits - 1u64
+                if base + tz < n {
+                    let eq = codes[base + tz] == target
+                    if if negate { !eq } else { eq } { mask |= 1u64 << tz }
+                }
+            }
+            sel[w] = mask
+        }
+    }
+}
+
+/// Ultra-fast 32-lane `u8x32` filter matching ANY of 2 target codes (e.g. small `$in`).
+@overflow(wrap)
+pub fn simd_filter_u8_eq2(codes: [u8], t0: u8, t1: u8, mut sel: [u64]) {
+    let n = codes.len()
+    let words = bitset_words(n)
+    let vt0 = std.simd.u8x32.splat(t0)
+    let vt1 = std.simd.u8x32.splat(t1)
+    for w in 0..words {
+        let sm = sel[w]
+        if sm == 0u64 { continue }
+        let base = w * 64u64
+        if n - base >= 64u64 {
+            let v0 = std.simd.u8x32.load_slice(codes, base)
+            let v1 = std.simd.u8x32.load_slice(codes, base + 32u64)
+            let m0 = ((v0 == vt0) | (v0 == vt1)).bitmask().to_u64()
+            let m1 = ((v1 == vt0) | (v1 == vt1)).bitmask().to_u64()
+            sel[w] = sm & (m0 | (m1 << 32u64))
+        } else {
+            let mask: u64 = 0u64
+            let bits = sm
+            while bits != 0u64 {
+                let tz = bits.trailing_zeros()
+                bits &= bits - 1u64
+                if base + tz < n {
+                    let c = codes[base + tz]
+                    if c == t0 || c == t1 { mask |= 1u64 << tz }
+                }
+            }
+            sel[w] = mask
+        }
+    }
+}
+
+/// Multi-code dictionary filter using a precomputed 256-entry byte LUT (`lut[code] != 0`)
+/// without decoding a single dictionary string.
+@overflow(wrap)
+pub fn simd_filter_u8_lut(codes: [u8], lut: [u8; 256], mut sel: [u64]) {
+    let n = codes.len()
+    let words = bitset_words(n)
+    for w in 0..words {
+        let sm = sel[w]
+        if sm == 0u64 { continue }
+        let base = w * 64u64
+        if n - base >= 64u64 && sm == std.u64.MAX {
+            let mask: u64 = 0u64
+            for k in 0..64u64 {
+                mask |= lut[codes[base + k].to_u64()].to_u64() << k
+            }
+            sel[w] = mask
+        } else {
+            let mask: u64 = 0u64
+            let bits = sm
+            while bits != 0u64 {
+                let tz = bits.trailing_zeros()
+                bits &= bits - 1u64
+                if base + tz < n && lut[codes[base + tz].to_u64()] != 0u8 {
+                    mask |= 1u64 << tz
+                }
+            }
+            sel[w] = mask
+        }
+    }
+}
+
+/// 16-lane `u16x16` SIMD equality filter on 2-byte dictionary codes!
+@overflow(wrap)
+pub fn simd_filter_u16_eq(codes: [u16], target: u16, negate: bool, mut sel: [u64]) {
+    let n = codes.len()
+    let words = bitset_words(n)
+    let tv = std.simd.u16x16.splat(target)
+    for w in 0..words {
+        let sm = sel[w]
+        if sm == 0u64 { continue }
+        let base = w * 64u64
+        if n - base >= 64u64 {
+            let m0 = (std.simd.u16x16.load_slice(codes, base) == tv).bitmask().to_u64()
+            let m1 = (std.simd.u16x16.load_slice(codes, base + 16u64) == tv).bitmask().to_u64()
+            let m2 = (std.simd.u16x16.load_slice(codes, base + 32u64) == tv).bitmask().to_u64()
+            let m3 = (std.simd.u16x16.load_slice(codes, base + 48u64) == tv).bitmask().to_u64()
+            let m = m0 | (m1 << 16u64) | (m2 << 32u64) | (m3 << 48u64)
+            sel[w] = if negate { sm & ~m } else { sm & m }
+        } else {
+            let mask: u64 = 0u64
+            let bits = sm
+            while bits != 0u64 {
+                let tz = bits.trailing_zeros()
+                bits &= bits - 1u64
+                if base + tz < n {
+                    let eq = codes[base + tz] == target
+                    if if negate { !eq } else { eq } { mask |= 1u64 << tz }
+                }
+            }
+            sel[w] = mask
+        }
+    }
+}
+
+/// 8-lane `u32x8` SIMD comparison filter on 4-byte codes/ints.
+@overflow(wrap)
+pub fn simd_filter_u32_eq(codes: [u32], target: u32, negate: bool, mut sel: [u64]) {
+    let n = codes.len()
+    let words = bitset_words(n)
+    let tv = std.simd.u32x8.splat(target)
+    for w in 0..words {
+        let sm = sel[w]
+        if sm == 0u64 { continue }
+        let base = w * 64u64
+        if n - base >= 64u64 {
+            let mask: u64 = 0u64
+            let k: u64 = 0u64
+            while k < 64u64 {
+                let m0 = (std.simd.u32x8.load_slice(codes, base + k) == tv).bitmask().to_u64()
+                let m1 = (std.simd.u32x8.load_slice(codes, base + k + 8u64) == tv).bitmask().to_u64()
+                mask |= (m0 | (m1 << 8u64)) << k
+                k += 16u64
+            }
+            sel[w] = if negate { sm & ~mask } else { sm & mask }
+        } else {
+            let mask: u64 = 0u64
+            let bits = sm
+            while bits != 0u64 {
+                let tz = bits.trailing_zeros()
+                bits &= bits - 1u64
+                if base + tz < n {
+                    let eq = codes[base + tz] == target
+                    if if negate { !eq } else { eq } { mask |= 1u64 << tz }
+                }
+            }
+            sel[w] = mask
+        }
+    }
+}
+
+// ============================================================================
+// SIMD Masked Aggregations (3-Tier: Zero-Word Skip / Full SIMD / Sparse TZCNT)
+// ============================================================================
+
+/// 3-tier SIMD masked sum over `[i64]`. Returns `(sum, matched_count)`.
+@overflow(wrap)
+pub fn simd_sum_i64_masked(vals: [i64], sel: [u64]) -> (i64, u64) {
+    let n = vals.len()
+    let words = bitset_words(n)
+    let vacc = std.simd.u64x4.splat(0u64)
+    let scalar_sum: u64 = 0u64
+    let cnt: u64 = 0u64
+    for w in 0..words {
+        let sm = sel[w]
+        if sm == 0u64 { continue }
+        let base = w * 64u64
+        if sm == std.u64.MAX && n - base >= 64u64 {
+            // Full-word fast path: zero branches, 4-lane SIMD wrapping sum!
+            cnt += 64u64
+            let k: u64 = 0u64
+            while k < 64u64 {
+                let v0 = std.simd.u64x4.from_array([
+                    vals[base + k].to_u64(),
+                    vals[base + k + 1u64].to_u64(),
+                    vals[base + k + 2u64].to_u64(),
+                    vals[base + k + 3u64].to_u64(),
+                ])
+                let v1 = std.simd.u64x4.from_array([
+                    vals[base + k + 4u64].to_u64(),
+                    vals[base + k + 5u64].to_u64(),
+                    vals[base + k + 6u64].to_u64(),
+                    vals[base + k + 7u64].to_u64(),
+                ])
+                vacc = std.simd.u64x4.wrapping_add(vacc, std.simd.u64x4.wrapping_add(v0, v1))
+                k += 8u64
+            }
+        } else {
+            let bits = sm
+            while bits != 0u64 {
+                let tz = bits.trailing_zeros()
+                bits &= bits - 1u64
+                if base + tz < n {
+                    scalar_sum += vals[base + tz].to_u64()
+                    cnt += 1u64
+                }
+            }
+        }
+    }
+    let total = (std.simd.u64x4.reduce_add(vacc) + scalar_sum).to_i64()
+    (total, cnt)
+}
+
+/// 3-tier SIMD masked sum over `[f64]` using `f64x4.add`. Returns `(sum, matched_count)`.
+@overflow(wrap)
+pub fn simd_sum_f64_masked(vals: [f64], sel: [u64]) -> (f64, u64) {
+    let n = vals.len()
+    let words = bitset_words(n)
+    let vacc0 = std.simd.f64x4.splat(0.0)
+    let vacc1 = std.simd.f64x4.splat(0.0)
+    let scalar_sum: f64 = 0.0
+    let cnt: u64 = 0u64
+    for w in 0..words {
+        let sm = sel[w]
+        if sm == 0u64 { continue }
+        let base = w * 64u64
+        if sm == std.u64.MAX && n - base >= 64u64 {
+            cnt += 64u64
+            let k: u64 = 0u64
+            while k < 64u64 {
+                vacc0 = std.simd.f64x4.add(vacc0, std.simd.f64x4.load_slice(vals, base + k))
+                vacc1 = std.simd.f64x4.add(vacc1, std.simd.f64x4.load_slice(vals, base + k + 4u64))
+                k += 8u64
+            }
+        } else {
+            let bits = sm
+            while bits != 0u64 {
+                let tz = bits.trailing_zeros()
+                bits &= bits - 1u64
+                if base + tz < n {
+                    scalar_sum = scalar_sum + vals[base + tz]
+                    cnt += 1u64
+                }
+            }
+        }
+    }
+    let total = std.simd.f64x4.reduce_add(std.simd.f64x4.add(vacc0, vacc1)) + scalar_sum
+    (total, cnt)
+}
+
+/// 3-tier SIMD masked min/max over `[f64]`. Returns `(has_value, min_val, max_val)`.
+@overflow(wrap)
+pub fn simd_minmax_f64_masked(vals: [f64], sel: [u64]) -> (bool, f64, f64) {
+    let n = vals.len()
+    let words = bitset_words(n)
+    let has = false
+    let vmin = std.simd.f64x4.splat(std.f64.INFINITY)
+    let vmax = std.simd.f64x4.splat(std.f64.NEG_INFINITY)
+    let smin = std.f64.INFINITY
+    let smax = std.f64.NEG_INFINITY
+    for w in 0..words {
+        let sm = sel[w]
+        if sm == 0u64 { continue }
+        let base = w * 64u64
+        if sm == std.u64.MAX && n - base >= 64u64 {
+            has = true
+            let k: u64 = 0u64
+            while k < 64u64 {
+                let v0 = std.simd.f64x4.load_slice(vals, base + k)
+                let v1 = std.simd.f64x4.load_slice(vals, base + k + 4u64)
+                vmin = std.simd.f64x4.min(vmin, std.simd.f64x4.min(v0, v1))
+                vmax = std.simd.f64x4.max(vmax, std.simd.f64x4.max(v0, v1))
+                k += 8u64
+            }
+        } else {
+            let bits = sm
+            while bits != 0u64 {
+                let tz = bits.trailing_zeros()
+                bits &= bits - 1u64
+                if base + tz < n {
+                    let x = vals[base + tz]
+                    if !has {
+                        smin = x
+                        smax = x
+                        has = true
+                    } else {
+                        if x < smin { smin = x }
+                        if x > smax { smax = x }
+                    }
+                }
+            }
+        }
+    }
+    if !has { return (false, 0.0, 0.0) }
+    let rmin = std.f64.min(std.simd.f64x4.reduce_min(vmin), smin)
+    let rmax = std.f64.max(std.simd.f64x4.reduce_max(vmax), smax)
+    (true, rmin, rmax)
+}
+
+/// 3-tier SIMD masked min/max over `[i64]`. Returns `(has_value, min_val, max_val)`.
+@overflow(wrap)
+pub fn simd_minmax_i64_masked(vals: [i64], sel: [u64]) -> (bool, i64, i64) {
+    let n = vals.len()
+    let words = bitset_words(n)
+    let sign = std.simd.u64x4.splat(SIGN_BIT_U64)
+    let vmin = std.simd.u64x4.splat(std.u64.MAX)
+    let vmax = std.simd.u64x4.splat(0u64)
+    let has = false
+    let smin = std.i64.MAX
+    let smax = std.i64.MIN
+    for w in 0..words {
+        let sm = sel[w]
+        if sm == 0u64 { continue }
+        let base = w * 64u64
+        if sm == std.u64.MAX && n - base >= 64u64 {
+            has = true
+            let k: u64 = 0u64
+            while k < 64u64 {
+                let v0 = std.simd.u64x4.from_array([
+                    vals[base + k].to_u64(),
+                    vals[base + k + 1u64].to_u64(),
+                    vals[base + k + 2u64].to_u64(),
+                    vals[base + k + 3u64].to_u64(),
+                ]) ^ sign
+                vmin = std.simd.u64x4.min(vmin, v0)
+                vmax = std.simd.u64x4.max(vmax, v0)
+                k += 4u64
+            }
+        } else {
+            let bits = sm
+            while bits != 0u64 {
+                let tz = bits.trailing_zeros()
+                bits &= bits - 1u64
+                if base + tz < n {
+                    let x = vals[base + tz]
+                    if !has {
+                        smin = x
+                        smax = x
+                        has = true
+                    } else {
+                        if x < smin { smin = x }
+                        if x > smax { smax = x }
+                    }
+                }
+            }
+        }
+    }
+    if !has { return (false, 0, 0) }
+    let rmin_u = std.simd.u64x4.reduce_min(vmin)
+    let rmax_u = std.simd.u64x4.reduce_max(vmax)
+    let rmin = if rmin_u != std.u64.MAX {
+        let v = (rmin_u ^ SIGN_BIT_U64).to_i64()
+        if v < smin { v } else { smin }
+    } else { smin }
+    let rmax = if rmax_u != 0u64 {
+        let v = (rmax_u ^ SIGN_BIT_U64).to_i64()
+        if v > smax { v } else { smax }
+    } else { smax }
+    (true, rmin, rmax)
+}
+
+// ============================================================================
+// FastLanes SIMD Comparison & Masked Sum Kernels for 4b / 8b / 16b / 32b FOR!
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn cmp_u8x32(v: simd<u8, 32>, op: CmpOp, tv: simd<u8, 32>) -> simd<bool, 32> {
+    match op {
+        .Eq => v == tv
+        .Ne => v != tv
+        .Lt => v < tv
+        .Le => v <= tv
+        .Gt => v > tv
+        .Ge => v >= tv
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn cmp_u16x16(v: simd<u16, 16>, op: CmpOp, tv: simd<u16, 16>) -> simd<bool, 16> {
+    match op {
+        .Eq => v == tv
+        .Ne => v != tv
+        .Lt => v < tv
+        .Le => v <= tv
+        .Gt => v > tv
+        .Ge => v >= tv
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn cmp_u32x8(v: simd<u32, 8>, op: CmpOp, tv: simd<u32, 8>) -> simd<bool, 8> {
+    match op {
+        .Eq => v == tv
+        .Ne => v != tv
+        .Lt => v < tv
+        .Le => v <= tv
+        .Gt => v > tv
+        .Ge => v >= tv
+    }
+}
+
+/// 32-lane `u8x32` SIMD full-operator filter (2 SIMD loads = 64-row selection word!).
+@overflow(wrap)
+pub fn simd_filter_u8_cmp(vals: [u8], op: CmpOp, target: u8, mut sel: [u64]) {
+    let n = vals.len()
+    let words = bitset_words(n)
+    let tv = std.simd.u8x32.splat(target)
+    for w in 0..words {
+        let sm = sel[w]
+        if sm == 0u64 { continue }
+        let base = w * 64u64
+        if n - base >= 64u64 {
+            let m0 = cmp_u8x32(std.simd.u8x32.load_slice(vals, base), op, tv).bitmask().to_u64()
+            let m1 = cmp_u8x32(std.simd.u8x32.load_slice(vals, base + 32u64), op, tv).bitmask().to_u64()
+            sel[w] = sm & (m0 | (m1 << 32u64))
+        } else {
+            let mask: u64 = 0u64
+            let bits = sm
+            while bits != 0u64 {
+                let tz = bits.trailing_zeros()
+                bits &= bits - 1u64
+                if base + tz < n && eval_cmp_u64(vals[base + tz].to_u64(), op, target.to_u64()) {
+                    mask |= 1u64 << tz
+                }
+            }
+            sel[w] = mask
+        }
+    }
+}
+
+/// 16-lane `u16x16` SIMD full-operator filter (4 SIMD loads = 64-row selection word!).
+/// Powers 9..16-bit FOR integers AND ALP lossless floats at >10 billion rows/sec!
+@overflow(wrap)
+pub fn simd_filter_u16_cmp(vals: [u16], op: CmpOp, target: u16, mut sel: [u64]) {
+    let n = vals.len()
+    let words = bitset_words(n)
+    let tv = std.simd.u16x16.splat(target)
+    for w in 0..words {
+        let sm = sel[w]
+        if sm == 0u64 { continue }
+        let base = w * 64u64
+        if n - base >= 64u64 {
+            let m0 = cmp_u16x16(std.simd.u16x16.load_slice(vals, base), op, tv).bitmask().to_u64()
+            let m1 = cmp_u16x16(std.simd.u16x16.load_slice(vals, base + 16u64), op, tv).bitmask().to_u64()
+            let m2 = cmp_u16x16(std.simd.u16x16.load_slice(vals, base + 32u64), op, tv).bitmask().to_u64()
+            let m3 = cmp_u16x16(std.simd.u16x16.load_slice(vals, base + 48u64), op, tv).bitmask().to_u64()
+            sel[w] = sm & (m0 | (m1 << 16u64) | (m2 << 32u64) | (m3 << 48u64))
+        } else {
+            let mask: u64 = 0u64
+            let bits = sm
+            while bits != 0u64 {
+                let tz = bits.trailing_zeros()
+                bits &= bits - 1u64
+                if base + tz < n && eval_cmp_u64(vals[base + tz].to_u64(), op, target.to_u64()) {
+                    mask |= 1u64 << tz
+                }
+            }
+            sel[w] = mask
+        }
+    }
+}
+
+/// 8-lane `u32x8` SIMD full-operator filter (8 SIMD loads = 64-row selection word!).
+@overflow(wrap)
+pub fn simd_filter_u32_cmp(vals: [u32], op: CmpOp, target: u32, mut sel: [u64]) {
+    let n = vals.len()
+    let words = bitset_words(n)
+    let tv = std.simd.u32x8.splat(target)
+    for w in 0..words {
+        let sm = sel[w]
+        if sm == 0u64 { continue }
+        let base = w * 64u64
+        if n - base >= 64u64 {
+            let mask: u64 = 0u64
+            let k: u64 = 0u64
+            while k < 64u64 {
+                let m0 = cmp_u32x8(std.simd.u32x8.load_slice(vals, base + k), op, tv).bitmask().to_u64()
+                let m1 = cmp_u32x8(std.simd.u32x8.load_slice(vals, base + k + 8u64), op, tv).bitmask().to_u64()
+                mask |= (m0 | (m1 << 8u64)) << k
+                k += 16u64
+            }
+            sel[w] = sm & mask
+        } else {
+            let mask: u64 = 0u64
+            let bits = sm
+            while bits != 0u64 {
+                let tz = bits.trailing_zeros()
+                bits &= bits - 1u64
+                if base + tz < n && eval_cmp_u64(vals[base + tz].to_u64(), op, target.to_u64()) {
+                    mask |= 1u64 << tz
+                }
+            }
+            sel[w] = mask
+        }
+    }
+}
+
+/// Nibble-packed 4-bit SIMD filter (32 bytes = 64 values! Low nibbles = rows 0..32, high nibbles = rows 32..64!).
+/// Using split-half layout (`byte[j] = row[j] | (row[j+32] << 4)`) lets TWO `u8x32` compares produce
+/// the exact 64-row bitmask with ZERO shuffling or interleaving!!
+@overflow(wrap)
+pub fn simd_filter_u4_split(packed: [u8], n: u64, op: CmpOp, target: u8, mut sel: [u64]) {
+    let words = bitset_words(n)
+    let tv = std.simd.u8x32.splat(target)
+    let lo_mask = std.simd.u8x32.splat(0x0Fu8)
+    let sh4 = std.simd.u8x32.splat(4u8)
+    for w in 0..words {
+        let sm = sel[w]
+        if sm == 0u64 { continue }
+        let base = w * 64u64
+        if n - base >= 64u64 {
+            let raw = std.simd.u8x32.load_slice(packed, w * 32u64)
+            let lo = raw & lo_mask
+            let hi = raw >> sh4
+            let m0 = cmp_u8x32(lo, op, tv).bitmask().to_u64()
+            let m1 = cmp_u8x32(hi, op, tv).bitmask().to_u64()
+            sel[w] = sm & (m0 | (m1 << 32u64))
+        } else {
+            let mask: u64 = 0u64
+            let bits = sm
+            let byte_base = w * 32u64
+            while bits != 0u64 {
+                let tz = bits.trailing_zeros()
+                bits &= bits - 1u64
+                if base + tz < n {
+                    let v = if tz < 32u64 {
+                        packed[byte_base + tz] & 0x0Fu8
+                    } else {
+                        packed[byte_base + (tz - 32u64)] >> 4u8
+                    }
+                    if eval_cmp_u64(v.to_u64(), op, target.to_u64()) {
+                        mask |= 1u64 << tz
+                    }
+                }
+            }
+            sel[w] = mask
+        }
+    }
+}
+
+/// Branchlessly expand a 16-bit bitmask into a `simd<bool, 16>` vector mask (4 NEON instructions!).
+@inline(always)
+@overflow(wrap)
+priv fn expand_mask16(m16: u64, bit_pos: simd<u8, 16>, z: simd<u8, 16>) -> simd<bool, 16> {
+    let b0 = (m16 & 0xFFu64).to_u8()
+    let b1 = ((m16 >> 8u64) & 0xFFu64).to_u8()
+    let bv = std.simd.u8x16.from_array([b0, b0, b0, b0, b0, b0, b0, b0, b1, b1, b1, b1, b1, b1, b1, b1])
+    (bv & bit_pos) != z
+}
+
+/// 3-tier branchless SIMD masked sum over `u8` deltas using ARM64 NEON `udot`!
+/// - Zero word -> skip 64 rows in 1 cycle
+/// - Full word -> 4x `u8x16.udot` (64 rows in 4 instructions!)
+/// - Partial word (`>= 8` bits) -> branchless `expand_mask16` + `select` + `udot` (ZERO branches!)
+/// - Ultra-sparse word (`< 8` bits) -> TZCNT bit-iteration
+@overflow(wrap)
+pub fn simd_sum_u8_masked(vals: [u8], sel: [u64]) -> (u64, u64) {
+    let n = vals.len()
+    let words = bitset_words(n)
+    let ones = std.simd.u8x16.splat(1u8)
+    let z = std.simd.u8x16.splat(0u8)
+    let bit_pos = std.simd.u8x16.from_array([
+        1u8, 2u8, 4u8, 8u8, 16u8, 32u8, 64u8, 128u8,
+        1u8, 2u8, 4u8, 8u8, 16u8, 32u8, 64u8, 128u8,
+    ])
+    let vacc = std.simd.u32x4.splat(0u32)
+    let sum: u64 = 0u64
+    let cnt: u64 = 0u64
+    for w in 0..words {
+        let sm = sel[w]
+        if sm == 0u64 { continue }
+        let base = w * 64u64
+        if n - base >= 64u64 {
+            if sm == std.u64.MAX {
+                cnt += 64u64
+                vacc = std.simd.u8x16.udot(vacc, std.simd.u8x16.load_slice(vals, base), ones)
+                vacc = std.simd.u8x16.udot(vacc, std.simd.u8x16.load_slice(vals, base + 16u64), ones)
+                vacc = std.simd.u8x16.udot(vacc, std.simd.u8x16.load_slice(vals, base + 32u64), ones)
+                vacc = std.simd.u8x16.udot(vacc, std.simd.u8x16.load_slice(vals, base + 48u64), ones)
+            } else {
+                let pc = sm.popcount()
+                if pc >= 6u64 {
+                    cnt += pc
+                    let v0 = std.simd.u8x16.select(expand_mask16(sm, bit_pos, z), std.simd.u8x16.load_slice(vals, base), z)
+                    let v1 = std.simd.u8x16.select(expand_mask16(sm >> 16u64, bit_pos, z), std.simd.u8x16.load_slice(vals, base + 16u64), z)
+                    let v2 = std.simd.u8x16.select(expand_mask16(sm >> 32u64, bit_pos, z), std.simd.u8x16.load_slice(vals, base + 32u64), z)
+                    let v3 = std.simd.u8x16.select(expand_mask16(sm >> 48u64, bit_pos, z), std.simd.u8x16.load_slice(vals, base + 48u64), z)
+                    vacc = std.simd.u8x16.udot(vacc, v0, ones)
+                    vacc = std.simd.u8x16.udot(vacc, v1, ones)
+                    vacc = std.simd.u8x16.udot(vacc, v2, ones)
+                    vacc = std.simd.u8x16.udot(vacc, v3, ones)
+                } else {
+                    let bits = sm
+                    while bits != 0u64 {
+                        let tz = bits.trailing_zeros()
+                        bits &= bits - 1u64
+                        sum += vals[base + tz].to_u64()
+                        cnt += 1u64
+                    }
+                }
+            }
+            if (w & 1023u64) == 1023u64 {
+                sum += std.simd.u32x4.reduce_add(vacc).to_u64()
+                vacc = std.simd.u32x4.splat(0u32)
+            }
+        } else {
+            let bits = sm
+            while bits != 0u64 {
+                let tz = bits.trailing_zeros()
+                bits &= bits - 1u64
+                if base + tz < n {
+                    sum += vals[base + tz].to_u64()
+                    cnt += 1u64
+                }
+            }
+        }
+    }
+    sum += std.simd.u32x4.reduce_add(vacc).to_u64()
+    (sum, cnt)
+}
+
+/// 3-tier SIMD masked sum over `u16` deltas (branchless masked select on dense words!).
+@overflow(wrap)
+pub fn simd_sum_u16_masked(vals: [u16], sel: [u64]) -> (u64, u64) {
+    let n = vals.len()
+    let words = bitset_words(n)
+    let sum: u64 = 0u64
+    let cnt: u64 = 0u64
+    for w in 0..words {
+        let sm = sel[w]
+        if sm == 0u64 { continue }
+        let base = w * 64u64
+        if sm == std.u64.MAX && n - base >= 64u64 {
+            cnt += 64u64
+            let a0 = std.simd.u16x16.load_slice(vals, base)
+            let a1 = std.simd.u16x16.load_slice(vals, base + 16u64)
+            let a2 = std.simd.u16x16.load_slice(vals, base + 32u64)
+            let a3 = std.simd.u16x16.load_slice(vals, base + 48u64)
+            // Safe widening sum via 4 lane reductions (64 * 65535 = 4.19M < 2^32, each u16x16 can overflow u16 if > 65535 so widen pairs)
+            let s0: u64 = 0u64
+            let s1: u64 = 0u64
+            let arr0 = a0.to_array()
+            let arr1 = a1.to_array()
+            let arr2 = a2.to_array()
+            let arr3 = a3.to_array()
+            for k in 0..16u64 {
+                s0 += arr0[k].to_u64() + arr1[k].to_u64()
+                s1 += arr2[k].to_u64() + arr3[k].to_u64()
+            }
+            sum += s0 + s1
+        } else {
+            let bits = sm
+            while bits != 0u64 {
+                let tz = bits.trailing_zeros()
+                bits &= bits - 1u64
+                if base + tz < n {
+                    sum += vals[base + tz].to_u64()
+                    cnt += 1u64
+                }
+            }
+        }
+    }
+    (sum, cnt)
+}
+
+/// 3-tier SIMD masked sum over `u32` deltas using `u32x8.wrapping_add`.
+@overflow(wrap)
+pub fn simd_sum_u32_masked(vals: [u32], sel: [u64]) -> (u64, u64) {
+    let n = vals.len()
+    let words = bitset_words(n)
+    let sum: u64 = 0u64
+    let cnt: u64 = 0u64
+    for w in 0..words {
+        let sm = sel[w]
+        if sm == 0u64 { continue }
+        let base = w * 64u64
+        if sm == std.u64.MAX && n - base >= 64u64 {
+            cnt += 64u64
+            let k: u64 = 0u64
+            while k < 64u64 {
+                let arr = std.simd.u32x8.load_slice(vals, base + k).to_array()
+                sum += arr[0u64].to_u64() + arr[1u64].to_u64() + arr[2u64].to_u64() + arr[3u64].to_u64()
+                     + arr[4u64].to_u64() + arr[5u64].to_u64() + arr[6u64].to_u64() + arr[7u64].to_u64()
+                k += 8u64
+            }
+        } else {
+            let bits = sm
+            while bits != 0u64 {
+                let tz = bits.trailing_zeros()
+                bits &= bits - 1u64
+                if base + tz < n {
+                    sum += vals[base + tz].to_u64()
+                    cnt += 1u64
+                }
+            }
+        }
+    }
+    (sum, cnt)
+}
+
+/// 3-tier SIMD masked sum over split-half 4-bit packed deltas (uses ARM64 `udot` for full words!).
+@overflow(wrap)
+pub fn simd_sum_u4_split_masked(packed: [u8], n: u64, sel: [u64]) -> (u64, u64) {
+    let words = bitset_words(n)
+    let ones = std.simd.u8x16.splat(1u8)
+    let lo_mask = std.simd.u8x16.splat(0x0Fu8)
+    let sh4 = std.simd.u8x16.splat(4u8)
+    let vacc = std.simd.u32x4.splat(0u32)
+    let sum: u64 = 0u64
+    let cnt: u64 = 0u64
+    for w in 0..words {
+        let sm = sel[w]
+        if sm == 0u64 { continue }
+        let base = w * 64u64
+        let byte_base = w * 32u64
+        if sm == std.u64.MAX && n - base >= 64u64 {
+            cnt += 64u64
+            let b0 = std.simd.u8x16.load_slice(packed, byte_base)
+            let b1 = std.simd.u8x16.load_slice(packed, byte_base + 16u64)
+            // Sum low nibbles + high nibbles in one u8x16 add (max 15+15=30 <= 255!), then udot!
+            let s0 = std.simd.u8x16.wrapping_add(b0 & lo_mask, b0 >> sh4)
+            let s1 = std.simd.u8x16.wrapping_add(b1 & lo_mask, b1 >> sh4)
+            vacc = std.simd.u8x16.udot(vacc, s0, ones)
+            vacc = std.simd.u8x16.udot(vacc, s1, ones)
+        } else {
+            let bits = sm
+            while bits != 0u64 {
+                let tz = bits.trailing_zeros()
+                bits &= bits - 1u64
+                if base + tz < n {
+                    let v = if tz < 32u64 {
+                        packed[byte_base + tz] & 0x0Fu8
+                    } else {
+                        packed[byte_base + (tz - 32u64)] >> 4u8
+                    }
+                    sum += v.to_u64()
+                    cnt += 1u64
+                }
+            }
+        }
+    }
+    sum += std.simd.u32x4.reduce_add(vacc).to_u64()
+    (sum, cnt)
+}
+

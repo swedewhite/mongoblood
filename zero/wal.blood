@@ -1,0 +1,168 @@
+/// Object-Storage-Native Group-Commit L0 BSON-WAL with CAS Sequence-Number Fencing.
+///
+/// Key properties (SlateDB / WarpStream playbook):
+/// - **Amortized S3/GCS PUTs**: hundreds or thousands of concurrent `insert`/`replace`/`delete`
+///   mutations are batched into ONE immutable `.bsonlog` object (`W3B1` + CRC-32C).
+/// - **Split-Brain Fencing without Raft/ZooKeeper**: every WAL file `wal/00000042.bsonlog` is
+///   committed via `ObjectStore.put_if_absent` (S3 `If-None-Match: *`, GCS `ifGenerationMatch=0`).
+///   A zombie writer from an old epoch receives `ZeroError.Fenced` (HTTP 412) and halts immediately!
+/// - **RPO=0 Crash Recovery**: a fresh stateless node opens the latest snapshot (`last_wal_seq`),
+///   replays sequential `wal/<seq>.bsonlog` objects from S3 until `NotFound`, and recovers every
+///   single acknowledged write!
+namespace mongoblood.zero
+
+pub const WAL_MAGIC: [u8; 4] = b"W3B1"
+pub const WAL_OP_UPSERT: u8 = 1u8
+pub const WAL_OP_DELETE: u8 = 2u8
+pub const MAX_WAL_BATCH_BYTES: u64 = 67_108_864u64
+pub const MAX_WAL_RECORDS: u64 = 1_000_000u64
+
+/// A single mutation inside an immutable L0 BSON-WAL object.
+@derive(Eq, Show)
+pub enum WalOp {
+    /// Insert or replace document (raw BSON document bytes containing `_id`).
+    Upsert { raw_bson: Vec<u8> }
+    /// Delete document by canonical `_id` key bytes (encoded via `bson.encode_canonical_key`).
+    Delete { id_key: Vec<u8> }
+}
+
+/// Decoded immutable L0 WAL batch stored at `<root>/wal/0000000N.bsonlog`.
+pub struct WalBatch {
+    pub seq: u64
+    pub epoch: u64
+    pub ops: Vec<WalOp>
+}
+
+/// Format an 8-digit zero-padded sequence filename: `00000042.bsonlog`.
+pub fn format_wal_filename(seq: u64) -> str {
+    let s = "$seq"
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    if s.len() < 8u64 {
+        for _ in 0..(8u64 - s.len()) { out.push_byte('0') }
+    }
+    out.push_str(s)
+    out.push_str(".bsonlog")
+    out.to_str() catch { _ => "${seq}.bsonlog" }
+}
+
+/// Construct the full confined object path `<root_uri>/wal/0000000N.bsonlog`.
+pub fn wal_object_path(root_uri: str, seq: u64) -> str {
+    let wal_dir = mongoblood.lakehouse.join_store_path(root_uri, "wal")
+    mongoblood.lakehouse.join_store_path(wal_dir, format_wal_filename(seq))
+}
+
+/// Serialize a `WalBatch` into our compact, CRC-32C-verified binary `.bsonlog` format.
+pub fn encode_wal_batch(seq: u64, epoch: u64, ops: [WalOp]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64 + ops.len() * 64u64)
+    out.push_bytes(WAL_MAGIC)
+    out.push_u64_le(seq)
+    out.push_u64_le(epoch)
+    out.push_u32_le(ops.len().to_u32())
+    for i in 0..ops.len() {
+        match ops[i] {
+            .Upsert { raw_bson } => {
+                out.push_byte(WAL_OP_UPSERT)
+                out.push_u32_le(raw_bson.len().to_u32())
+                out.push_bytes(raw_bson.view_of())
+            }
+            .Delete { id_key } => {
+                out.push_byte(WAL_OP_DELETE)
+                out.push_u32_le(id_key.len().to_u32())
+                out.push_bytes(id_key.view_of())
+            }
+        }
+    }
+    let crc = std.hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Verify CRC-32C and decode a binary `.bsonlog` batch with strict bounds checks.
+pub fn decode_wal_batch(raw: [u8]) -> WalBatch fails { ZeroError } {
+    if raw.len() < 28u64 {
+        fail .WalCorrupt { msg: "WAL batch truncated (< 28 bytes)" }
+    }
+    if !std.bytes.eq(raw[0..4u64], WAL_MAGIC) {
+        fail .WalCorrupt { msg: "invalid W3B1 WAL magic" }
+    }
+    let payload_end = raw.len() - 4u64
+    let expected = std.bytes.load_u32_le(raw, payload_end)
+    let actual = std.hash.crc32c(raw[0..payload_end])
+    if actual != expected {
+        fail .ChecksumMismatch { expected, actual }
+    }
+    let r = std.bytes.Reader.new(raw[4u64..payload_end])
+    let .Some(seq) = r.u64_le() else { fail .WalCorrupt { msg: "missing seq" } }
+    let .Some(epoch) = r.u64_le() else { fail .WalCorrupt { msg: "missing epoch" } }
+    let .Some(cnt_u32) = r.u32_le() else { fail .WalCorrupt { msg: "missing count" } }
+    let cnt = cnt_u32.to_u64()
+    if cnt > MAX_WAL_RECORDS || cnt > r.remaining() / 5u64 {
+        fail .WalCorrupt { msg: "WAL record count $cnt exceeds remaining bounds" }
+    }
+    let ops = Vec.with_capacity<WalOp>(cnt)
+    for _ in 0..cnt {
+        let .Some(op_tag) = r.u8() else { fail .WalCorrupt { msg: "truncated op tag" } }
+        let .Some(plen_u32) = r.u32_le() else { fail .WalCorrupt { msg: "truncated payload len" } }
+        let plen = plen_u32.to_u64()
+        if plen > mongoblood.bson.MAX_BSON_DOC_SIZE || plen > r.remaining() {
+            fail .WalCorrupt { msg: "WAL payload length $plen exceeds bounds" }
+        }
+        let .Some(sl) = r.take(plen) else { fail .WalCorrupt { msg: "truncated WAL payload" } }
+        if op_tag == WAL_OP_UPSERT {
+            ops.push(.Upsert { raw_bson: sl.to_vec() })
+        } else if op_tag == WAL_OP_DELETE {
+            ops.push(.Delete { id_key: sl.to_vec() })
+        } else {
+            fail .WalCorrupt { msg: "unknown WAL op tag $op_tag" }
+        }
+    }
+    WalBatch { seq, epoch, ops }
+}
+
+/// Atomically commit one WAL batch to object storage using CAS (`put_if_absent`).
+/// Fails with `ZeroError.Fenced` if another writer already claimed `seq`!
+pub fn wal_commit_batch(
+    root_uri: str,
+    seq: u64,
+    epoch: u64,
+    ops: [WalOp],
+) -> (str, u64) needs { mongoblood.lakehouse.ObjectStore } fails { ZeroError } {
+    let path = wal_object_path(root_uri, seq)
+    let raw = encode_wal_batch(seq, epoch, ops)
+    let nbytes = raw.len()
+    mongoblood.lakehouse.ObjectStore.put_if_absent(path, raw.view_of()) catch {
+        mongoblood.lakehouse.LakehouseError.Conflict { path: cp } => fail .Fenced { path: cp }
+        e => fail .Store { msg: "$e" }
+    }
+    (path, nbytes)
+}
+
+/// Replay all durable L0 WAL batches sequentially starting at `start_seq` until `NotFound`!
+/// Returns `(highest_replayed_seq, batches)`.
+pub fn wal_replay_from(
+    root_uri: str,
+    start_seq: u64,
+    max_batches: u64 = 10_000u64,
+) -> (u64, Vec<WalBatch>) needs { mongoblood.lakehouse.ObjectStore } fails { ZeroError } {
+    let batches: Vec<WalBatch> = []
+    let cur_seq = start_seq
+    let highest = if start_seq > 0u64 { start_seq - 1u64 } else { 0u64 }
+    while batches.len() < max_batches {
+        let path = wal_object_path(root_uri, cur_seq)
+        let res = try mongoblood.lakehouse.ObjectStore.get(path, MAX_WAL_BATCH_BYTES)
+        match res {
+            .Ok(raw) => {
+                let batch = decode_wal_batch(raw.view_of())?
+                if batch.seq != cur_seq {
+                    fail .WalCorrupt { msg: "WAL sequence mismatch: expected $cur_seq, got ${batch.seq}" }
+                }
+                highest = cur_seq
+                batches.push(move batch)
+                cur_seq += 1u64
+            }
+            .Err(mongoblood.lakehouse.LakehouseError.NotFound { .. }) => break
+            .Err(e) => fail .Store { msg: "$e" }
+        }
+    }
+    (highest, batches)
+}

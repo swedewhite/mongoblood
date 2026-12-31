@@ -1,0 +1,846 @@
+/// End-to-End Integration Test Suite for MongoBlood's 4 Production HTAP Components:
+/// 1. `ObjectStore.S3` (AWS SigV4 signing + live loopback mock S3 + Iceberg v2 ACID + 412 conflict)
+/// 2. `ObjectStore.Gcs` (Bearer auth + live loopback mock GCS JSON API + Iceberg v2 on `gs://`)
+/// 3. Concurrent MVCC (`MvccCollection` + `MvccDatabase` isolated OLAP pool + zero-stall background compactor)
+/// 4. `$changeStream` CDC client over live `OP_MSG` loopback mock `mongod` with crash-reconnect & durable resume tokens
+/// 5. Smart `OP_MSG` HTAP Proxy Router (`Client -> Proxy -> {Upstream mongod OLTP, MongoBlood MVCC OLAP}`)
+namespace mongoblood.platform_tests
+
+// ============================================================================
+// Shared HTTP Loopback Mock Server Helpers (for S3 & GCS tests)
+// ============================================================================
+
+priv fn find_bytes_seq(hay: [u8], needle: [u8]) -> Option<u64> {
+    if needle.is_empty() || hay.len() < needle.len() { return .None }
+    let lim = hay.len() - needle.len() + 1u64
+    for i in 0..lim {
+        if std.bytes.eq(hay[i..i + needle.len()], needle) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn read_http_request(fd: std.os.Fd) -> Option<(str, str, str, Vec<u8>)> needs { std.sys.Net } {
+    // Returns `(method, target, raw_headers_str, body)`
+    let rx = std.bytes.Bytes.with_capacity(8192u64)
+    let hdr_end: Option<u64> = .None
+    while hdr_end is .None {
+        let n = std.sys.Net.recv_upto(fd, mut rx, 65_536u64) catch { _ => return .None }
+        if n == 0u64 { return .None }
+        hdr_end = find_bytes_seq(rx.view_of(), b"\r\n\r\n")
+    }
+    let .Some(he) = hdr_end else { return .None }
+    let hdr_str = std.text.from_utf8_slice(rx.view_of()[0..he]) catch { _ => return .None }
+    // Parse `METHOD TARGET HTTP/1.1`
+    let first_cr = std.bytes.find_byte(hdr_str, 0u64, hdr_str.len(), '\r')
+    let sp1 = std.bytes.find_byte(hdr_str, 0u64, first_cr, ' ')
+    let sp2 = std.bytes.find_byte(hdr_str, sp1 + 1u64, first_cr, ' ')
+    if sp2 >= first_cr { return .None }
+    let method: view str = hdr_str[0u64..sp1]
+    let target: view str = hdr_str[sp1 + 1u64..sp2]
+
+    // Find Content-Length (case-insensitive search for "content-length:")
+    let content_len: u64 = 0u64
+    let pos = first_cr + 2u64
+    while pos < hdr_str.len() {
+        let le = std.bytes.find_byte(hdr_str, pos, hdr_str.len(), '\r')
+        let line: view str = hdr_str[pos..le]
+        if line.starts_with("Content-Length:") || line.starts_with("content-length:") {
+            let v: view str = line[15u64..line.len()]
+            let cl_opt: Option<u64> = try std.num.parse_u64(v.trim())
+            if cl_opt is .Some(cl) { content_len = cl }
+        }
+        pos = le + 2u64
+    }
+    let total_need = he + 4u64 + content_len
+    while rx.len() < total_need {
+        let n = std.sys.Net.recv_upto(fd, mut rx, total_need - rx.len()) catch { _ => return .None }
+        if n == 0u64 { break }
+    }
+    let body = if rx.len() >= total_need {
+        rx.view_of()[he + 4u64..total_need].to_vec()
+    } else {
+        rx.view_of()[he + 4u64..rx.len()].to_vec()
+    }
+    .Some((method.to_owned(), target.to_owned(), hdr_str, body))
+}
+
+priv fn send_http_reply(fd: std.os.Fd, status_line: str, body: [u8], extra_hdr: str = "") needs { std.sys.Net } {
+    let out = std.bytes.Bytes.with_capacity(256u64 + body.len())
+    out.push_str("HTTP/1.1 ")
+    out.push_str(status_line)
+    out.push_str("\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n")
+    if !extra_hdr.is_empty() {
+        out.push_str(extra_hdr)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    if !body.is_empty() { out.push_bytes(body) }
+    let _ = try std.sys.Net.send(fd, out.view_of())
+}
+
+// ============================================================================
+// Test 1: AWS SigV4 + Live Loopback S3 Mock + Iceberg v2 on `s3://`
+// ============================================================================
+
+test "Platform [1]: AWS SigV4 signing + live S3 ObjectStore + Iceberg v2 ACID commits & 412 conflict" {
+    // 1a. Verify deterministic AWS SigV4 structure & payload SHA-256
+    let auth = mongoblood.lakehouse.sign_aws_sigv4(
+        "PUT",
+        "/lake-bucket/warehouse/orders/metadata/v1.metadata.json",
+        "",
+        "127.0.0.1:9000",
+        "us-east-1",
+        "s3",
+        "AKIAIOSFODNN7EXAMPLE",
+        std.Redacted.new("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+        .None,
+        "20261231T120000Z",
+        b"hello-iceberg",
+        "*",
+    )
+    assert auth.amz_date == "20261231T120000Z"
+    assert auth.signed_headers == "host;if-none-match;x-amz-content-sha256;x-amz-date"
+    assert auth.authorization.starts_with("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261231/us-east-1/s3/aws4_request, SignedHeaders=host;if-none-match;x-amz-content-sha256;x-amz-date, Signature=")
+    // Exact SHA-256 of "hello-iceberg"
+    assert auth.payload_sha256 == std.enc.hex_str(std.crypto.sha256(b"hello-iceberg"))
+
+    // 1b. Verify cloud URI confinement blocks escapes and cross-scheme attacks
+    assert (try mongoblood.lakehouse.confine_iceberg_path("s3://b/tbl", "s3://b/tbl/data/seg-1.f3v")) is .Ok(_)
+    assert (try mongoblood.lakehouse.confine_iceberg_path("s3://b/tbl", "gs://b/tbl/data/seg-1.f3v")) is .Err(_)
+    assert (try mongoblood.lakehouse.confine_iceberg_path("s3://b/tbl", "s3://b/tbl/../other/x")) is .Err(_)
+    assert (try mongoblood.lakehouse.confine_iceberg_path("s3://b/tbl", "s3://b/tbl_evil/x")) is .Err(_)
+
+    // 1c. Live loopback HTTP/1.1 mock S3 server validating SigV4 headers & `If-None-Match: *`!
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let store_map = std.sync.Shared.new_mutex(
+            std.SecureMap.with_key<str, Vec<u8>>(mongoblood.opstore.fresh_sip_key())
+        )
+        defer std.sync.Shared.release_mutex(move store_map)
+        let sig_checks = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move sig_checks)
+        let stop_srv = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop_srv)
+
+        scope {
+            let srv = fork {
+                let sm = store_map.share()
+                defer std.sync.Shared.release_mutex(move sm)
+                let sc = sig_checks.share()
+                defer std.sync.Shared.release_atomic(move sc)
+                let st = stop_srv.share()
+                defer std.sync.Shared.release_atomic(move st)
+                while !(st.with { a => a.load(std.sync.Ordering.Acquire) }) {
+                    let cfd = std.sys.Net.accept(listener) catch { _ => break }
+                    defer std.sys.Net.close_quiet(move cfd)
+                    let .Some((method, target, hdrs, body)) = read_http_request(cfd) else { continue }
+                    // Verify real AWS SigV4 Authorization & payload hash!
+                    let expected_sha = std.enc.hex_str(std.crypto.sha256(body.view_of()))
+                    let has_auth = hdrs.contains("Authorization: AWS4-HMAC-SHA256 ")
+                        && hdrs.contains("x-amz-content-sha256: $expected_sha")
+                    if !has_auth {
+                        send_http_reply(cfd, "403 Forbidden", b"bad sigv4")
+                        continue
+                    }
+                    let _ = sc.with { a => a.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+
+                    if method == "PUT" {
+                        let cond = hdrs.contains("If-None-Match: *")
+                        let conflict = std.sync.Shared.with_mutex(sm) { mut m =>
+                            if cond && m.contains_str(target) {
+                                true
+                            } else {
+                                m.insert(target.clone(), body.clone())
+                                false
+                            }
+                        }
+                        if conflict { send_http_reply(cfd, "412 Precondition Failed", b"exists") }
+                        else { send_http_reply(cfd, "200 OK", []) }
+                    } else if method == "GET" {
+                        let found: Option<Vec<u8>> = std.sync.Shared.with_mutex(sm) { mut m =>
+                            match m.index_of_str_opt(target) {
+                                .Some(si) => .Some(m.values_view()[si].clone())
+                                .None => .None
+                            }
+                        }
+                        match found {
+                            .Some(bs) => send_http_reply(cfd, "200 OK", bs.view_of())
+                            .None => send_http_reply(cfd, "404 Not Found", b"no such key")
+                        }
+                    } else if method == "HEAD" {
+                        let sz: Option<u64> = std.sync.Shared.with_mutex(sm) { mut m =>
+                            match m.index_of_str_opt(target) {
+                                .Some(si) => .Some(m.values_view()[si].len())
+                                .None => .None
+                            }
+                        }
+                        match sz {
+                            .Some(n) => send_http_reply(cfd, "200 OK", [], "Content-Length: $n")
+                            .None => send_http_reply(cfd, "404 Not Found", [])
+                        }
+                    } else if method == "DELETE" {
+                        std.sync.Shared.with_mutex(sm) { mut m => let _ = m.remove(target) }
+                        send_http_reply(cfd, "204 No Content", [])
+                    }
+                }
+            }
+            defer std.tasks.Task.cancel(move srv)
+
+            // Build 2 real F3Segments to commit to S3 Iceberg v2 table!
+            let col1 = mongoblood.mql.Collection.new("orders", "ts", 64u64)
+            for i in 0..50i64 { let _ = col1.insert_json("{\"_id\":$i,\"ts\":${100 + i},\"region\":\"us\",\"amt\":10}")? }
+            let _ = col1.compact(false)
+            let col2 = mongoblood.mql.Collection.new("orders", "ts", 64u64)
+            for i in 50..100i64 { let _ = col2.insert_json("{\"_id\":$i,\"ts\":${1000 + i},\"region\":\"eu\",\"amt\":20}")? }
+            let _ = col2.compact(false)
+
+            let s3_cfg = mongoblood.lakehouse.S3Config {
+                endpoint: "http://127.0.0.1:$port",
+                bucket: "lake-bucket",
+                aws_region: "us-east-1",
+                access_key_id: "AKIA_TEST",
+                secret_access_key: std.Redacted.new("SECRET_TEST_KEY"),
+                path_style: true,
+            }
+
+            provide { mongoblood.lakehouse.ObjectStore.S3(s3_cfg) } {
+                let root = "s3://lake-bucket/warehouse/orders"
+                let tbl = mongoblood.lakehouse.IcebergTable.create_store(
+                    root, "uuid-s3", col1.segments[0u64].schema.view_of(), "ts", .Some("region")
+                )?
+                let s1 = tbl.commit_segment_store(col1.segments[0u64], "F3V", "region", "us", 1700000001000u64)?
+                let s2 = tbl.commit_segment_store(col2.segments[0u64], "PARQUET", "region", "eu", 1700000002000u64)?
+                assert s2 > s1
+
+                // Re-open table cleanly from S3!
+                let opened = mongoblood.lakehouse.IcebergTable.open_store(root)?
+                assert opened.metadata.current_snapshot_id == s2
+                assert opened.metadata.snapshots.len() == 2u64
+
+                // Partition + bounds pruning on S3!
+                let preds: Vec<mongoblood.lakehouse.IcebergPred> = [
+                    mongoblood.lakehouse.IcebergPred { col_name: "region", op: .Eq, value: .Str("us") },
+                ]
+                let plan = opened.plan_files_store(preds.view_of(), .None)?
+                assert plan.total_files == 2u64
+                assert plan.pruned_by_partition == 1u64
+                assert plan.matched_files.len() == 1u64
+                assert plan.matched_rows == 50u64
+
+                // Download & CRC-32C verify the F3V segment straight from S3!
+                let f3_seg = opened.read_f3_segment_store(plan.matched_files[0u64])?
+                assert f3_seg.total_rows == 50u64
+
+                // Optimistic concurrency: attempting `put_if_absent` on existing `v1.metadata.json` -> Conflict!
+                let conflict_res = try mongoblood.lakehouse.ObjectStore.put_if_absent(
+                    "s3://lake-bucket/warehouse/orders/metadata/v1.metadata.json",
+                    b"{}",
+                )
+                assert conflict_res is .Err(.Conflict { .. })
+            }
+
+            let checked = sig_checks.with { a => a.load(std.sync.Ordering.Acquire) }
+            assert checked >= 10u64
+            stop_srv.with { a => a.store(true, std.sync.Ordering.Release) }
+        }
+    }
+}
+
+// ============================================================================
+// Test 2: Live Loopback GCS JSON API Mock + Iceberg v2 on `gs://`
+// ============================================================================
+
+test "Platform [2]: Live GCS ObjectStore (Bearer auth + ifGenerationMatch=0) + Iceberg v2 on gs://" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let gcs_map = std.sync.Shared.new_mutex(
+            std.SecureMap.with_key<str, Vec<u8>>(mongoblood.opstore.fresh_sip_key())
+        )
+        defer std.sync.Shared.release_mutex(move gcs_map)
+        let stop_srv = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop_srv)
+
+        scope {
+            let srv = fork {
+                let sm = gcs_map.share()
+                defer std.sync.Shared.release_mutex(move sm)
+                let st = stop_srv.share()
+                defer std.sync.Shared.release_atomic(move st)
+                while !(st.with { a => a.load(std.sync.Ordering.Acquire) }) {
+                    let cfd = std.sys.Net.accept(listener) catch { _ => break }
+                    defer std.sys.Net.close_quiet(move cfd)
+                    let .Some((method, target, hdrs, body)) = read_http_request(cfd) else { continue }
+                    if !hdrs.contains("Authorization: Bearer gcs-secret-token") {
+                        send_http_reply(cfd, "401 Unauthorized", b"missing bearer")
+                        continue
+                    }
+                    if method == "POST" && target.contains("name=") {
+                        // Parse `name=<enc_key>[&ifGenerationMatch=0]`
+                        let .Some(ni) = find_bytes_seq(target, b"name=") else {
+                            send_http_reply(cfd, "400 Bad Request", []); continue
+                        }
+                        let name_start = ni + 5u64
+                        let amp = std.bytes.find_byte(target, name_start, target.len(), '&')
+                        let enc_key: view str = target[name_start..amp]
+                        let cond = target.contains("ifGenerationMatch=0")
+                        let conflict = std.sync.Shared.with_mutex(sm) { mut m =>
+                            if cond && m.contains_str(enc_key) {
+                                true
+                            } else {
+                                m.insert(enc_key.to_owned(), body.clone())
+                                false
+                            }
+                        }
+                        if conflict { send_http_reply(cfd, "412 Precondition Failed", b"gen mismatch") }
+                        else { send_http_reply(cfd, "200 OK", b"{\"ok\":true}") }
+                    } else if method == "GET" {
+                        // `/storage/v1/b/<bucket>/o/<enc_key>[?alt=media]`
+                        let .Some(oi) = find_bytes_seq(target, b"/o/") else {
+                            send_http_reply(cfd, "404 Not Found", []); continue
+                        }
+                        let kstart = oi + 3u64
+                        let qpos = std.bytes.find_byte(target, kstart, target.len(), '?')
+                        let enc_key: view str = target[kstart..qpos]
+                        let is_media = target.contains("alt=media")
+                        let found: Option<Vec<u8>> = std.sync.Shared.with_mutex(sm) { mut m =>
+                            match m.index_of_str_opt(enc_key) {
+                                .Some(si) => .Some(m.values_view()[si].clone())
+                                .None => .None
+                            }
+                        }
+                        match found {
+                            .Some(bs) => {
+                                if is_media {
+                                    send_http_reply(cfd, "200 OK", bs.view_of())
+                                } else {
+                                    let meta = "{\"size\":\"${bs.len()}\"}"
+                                    send_http_reply(cfd, "200 OK", meta)
+                                }
+                            }
+                            .None => send_http_reply(cfd, "404 Not Found", b"not found")
+                        }
+                    } else if method == "DELETE" {
+                        let .Some(oi) = find_bytes_seq(target, b"/o/") else {
+                            send_http_reply(cfd, "404 Not Found", []); continue
+                        }
+                        let enc_key: view str = target[oi + 3u64..target.len()]
+                        std.sync.Shared.with_mutex(sm) { mut m => let _ = m.remove(enc_key) }
+                        send_http_reply(cfd, "204 No Content", [])
+                    }
+                }
+            }
+            defer std.tasks.Task.cancel(move srv)
+
+            let col = mongoblood.mql.Collection.new("events", "ts", 32u64)
+            for i in 0..40i64 { let _ = col.insert_json("{\"_id\":$i,\"ts\":$i,\"v\":5}")? }
+            let _ = col.compact(false)
+
+            let gcs_cfg = mongoblood.lakehouse.GcsConfig {
+                endpoint: "http://127.0.0.1:$port",
+                bucket: "gcp-lake",
+                bearer_token: .Some(std.Redacted.new("gcs-secret-token")),
+            }
+
+            provide { mongoblood.lakehouse.ObjectStore.Gcs(gcs_cfg) } {
+                let root = "gs://gcp-lake/prod/events"
+                let tbl = mongoblood.lakehouse.IcebergTable.create_store(
+                    root, "uuid-gcs", col.segments[0u64].schema.view_of(), "ts", .None
+                )?
+                let sid = tbl.commit_segment_store(col.segments[0u64], "F3V", "", "", 1700000005000u64)?
+                let opened = mongoblood.lakehouse.IcebergTable.open_store(root)?
+                assert opened.metadata.current_snapshot_id == sid
+                let plan = opened.plan_files_store([], .None)?
+                assert plan.matched_rows == 40u64
+                let seg = opened.read_f3_segment_store(plan.matched_files[0u64])?
+                assert seg.total_rows == 40u64
+
+                // Head returns exact byte size from JSON metadata!
+                let hsz = mongoblood.lakehouse.ObjectStore.head(plan.matched_files[0u64].file_path)?
+                assert hsz == .Some(plan.matched_files[0u64].file_size_in_bytes)
+
+                // `ifGenerationMatch=0` fails with Conflict on existing metadata!
+                let c_res = try mongoblood.lakehouse.ObjectStore.put_if_absent(
+                    "gs://gcp-lake/prod/events/metadata/v1.metadata.json", b"{}"
+                )
+                assert c_res is .Err(.Conflict { .. })
+            }
+
+            stop_srv.with { a => a.store(true, std.sync.Ordering.Release) }
+        }
+    }
+}
+
+// ============================================================================
+// Test 3: Concurrent MVCC + Background Compaction Worker + OLAP Pool Isolation
+// ============================================================================
+
+test "Platform [3]: Concurrent MVCC atomic snapshot swap + background compactor + concurrent deletes/replaces" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = mongoblood.mql.MvccDatabase.new_secure("mvcc_prod", 2u64)
+        defer mongoblood.mql.MvccDatabase.release(move db)
+        let col = db.ensure_collection("orders", "ts", 64u64)
+        defer mongoblood.mql.MvccCollection.release(move col)
+
+        let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop_flag)
+        let wake_flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer std.sync.Shared.release_with(move wake_flag) { move wf => std.sync.WaitFlag.close(move wf) }
+
+        // Capture initial immutable v0 snapshot BEFORE any compaction happens!
+        let snap_v0 = col.snapshot()
+        defer std.sync.Shared.release(move snap_v0)
+        assert snap_v0.with { cat => cat.version } == 0u64
+
+        let worker_ch: std.sync.Channel<mongoblood.mql.MvccCollection> = std.sync.Channel.new(4u64)
+        defer std.sync.Channel.close_drain(move worker_ch) { move c => mongoblood.mql.MvccCollection.release(move c) }
+        for _ in 0..4u64 {
+            let h = col.share()
+            match worker_ch.try_send(move h) {
+                .Ok(_) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => mongoblood.mql.MvccCollection.release(move item)
+            }
+        }
+
+        let db_ch: std.sync.Channel<mongoblood.mql.MvccDatabase> = std.sync.Channel.new(2u64)
+        defer std.sync.Channel.close_drain(move db_ch) { move d => mongoblood.mql.MvccDatabase.release(move d) }
+        for _ in 0..2u64 {
+            let dh = db.share()
+            match db_ch.try_send(move dh) {
+                .Ok(_) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => mongoblood.mql.MvccDatabase.release(move item)
+            }
+        }
+
+        let comp_cfg = mongoblood.mql.CompactionConfig {
+            delta_threshold: 40u64,
+            poll_interval_ms: 5u64,
+            keep_raw_bson: true,
+        }
+        let agg_pipe = mongoblood.mql.parse_pipeline_json(
+            r#"[{"$group":{"_id":null,"cnt":{"$sum":1},"total":{"$sum":"$amt"}}}]"#
+        )?
+
+        scope {
+            // Dedicated background compaction worker
+            let comp_t = fork {
+                if (try worker_ch.recv()) is .Ok(cc) {
+                    defer mongoblood.mql.MvccCollection.release(move cc)
+                    let sf = stop_flag.share()
+                    defer std.sync.Shared.release_atomic(move sf)
+                    let wf = wake_flag.share()
+                    defer std.sync.Shared.release_with(move wf) { move f => std.sync.WaitFlag.close(move f) }
+                    mongoblood.mql.run_compaction_worker(cc, comp_cfg, sf, wf)
+                }
+            }
+            defer std.tasks.Task.cancel(move comp_t)
+
+            // OLTP writer inserting 200 docs, updating _id=10, deleting _id=20 while compactor swaps snapshots!
+            let writer_t = fork {
+                if (try worker_ch.recv()) is .Ok(wc) {
+                    defer mongoblood.mql.MvccCollection.release(move wc)
+                    let wf = wake_flag.share()
+                    defer std.sync.Shared.release_with(move wf) { move f => std.sync.WaitFlag.close(move f) }
+                    for i in 0..200i64 {
+                        let _ = try wc.insert_json("{\"_id\":$i,\"ts\":$i,\"amt\":10}")
+                        if i % 40 == 39 {
+                            wf.with { f => f.notify_all() }
+                        }
+                    }
+                    // Concurrent replace & delete across compacted & uncompacted boundaries!
+                    if (try mongoblood.bson.json_to_bson(r#"{"_id":10,"ts":10,"amt":100}"#)) is .Ok(rep_b) {
+                        let _ = try wc.replace_by_id(.Int64(10), rep_b.view_of())
+                    }
+                    let _ = wc.delete_by_id(.Int64(20))
+                }
+            }
+
+            // 2 concurrent OLAP readers running through the isolated OLAP permit pool!
+            let r1 = fork {
+                if (try db_ch.recv()) is .Ok(rdb) {
+                    defer mongoblood.mql.MvccDatabase.release(move rdb)
+                    for _ in 0..10u64 {
+                        let _ = try rdb.aggregate_isolated("orders", agg_pipe.view_of(), mongoblood.mql.QueryLimits {}, true)
+                    }
+                }
+            }
+            let r2 = fork {
+                if (try db_ch.recv()) is .Ok(rdb) {
+                    defer mongoblood.mql.MvccDatabase.release(move rdb)
+                    for _ in 0..10u64 {
+                        let _ = try rdb.aggregate_isolated("orders", agg_pipe.view_of(), mongoblood.mql.QueryLimits {}, false)
+                    }
+                }
+            }
+
+            std.tasks.Task.join_ok(move writer_t)
+            std.tasks.Task.join_ok(move r1)
+            std.tasks.Task.join_ok(move r2)
+            stop_flag.with { a => a.store(true, std.sync.Ordering.Release) }
+            wake_flag.with { wf => wf.notify_all() }
+        }
+
+        // Flush any remaining tail rows
+        let _ = col.compact_once(true)
+
+        // MVCC snapshot isolation proof: old `snap_v0` held before compaction is STILL version 0 with 0 segments!
+        assert snap_v0.with { cat => cat.version } == 0u64
+        assert snap_v0.with { cat => cat.segments.len() } == 0u64
+
+        // New published snapshot advanced cleanly!
+        let st = col.stats_snapshot()
+        assert st.snapshot_version >= 1u64
+        assert st.compactions_completed >= 1u64
+        assert st.oltp_writes == 202u64
+
+        // Exact HTAP analytical consistency: 200 inserted - 1 deleted = 199 rows;
+        // total = 198 * 10 + 100 = 2080!
+        let (rows, exp) = db.aggregate_isolated("orders", agg_pipe.view_of(), mongoblood.mql.QueryLimits {}, true)?
+        assert rows.len() == 1u64
+        assert rows[0u64].get_cloned("cnt") == .Some(.Int64(199))
+        assert rows[0u64].get_cloned("total") == .Some(.Int64(2080))
+        assert exp.strategy == .HtapVectorizedGlobalAgg
+    }
+}
+
+// ============================================================================
+// Test 4: Live `$changeStream` Client over OP_MSG with Crash-Recovery & Resume Tokens
+// ============================================================================
+
+priv fn make_cs_event(tok: str, op: str, id: i64, full_json: str, upd_json: str = "") -> mongoblood.bson.Value {
+    let ev = mongoblood.bson.Document.new()
+    let tok_doc = mongoblood.bson.Document.new()
+    tok_doc.push("_data", .Str(tok.clone()))
+    ev.push("_id", .Doc(move tok_doc))
+    ev.push("operationType", .Str(op.clone()))
+    let dk = mongoblood.bson.Document.new()
+    dk.push("_id", .Int64(id))
+    ev.push("documentKey", .Doc(move dk))
+    if !full_json.is_empty() {
+        if (try mongoblood.bson.json_to_bson(full_json)) is .Ok(raw) {
+            if (try mongoblood.bson.decode_doc(raw)) is .Ok(fd) {
+                ev.push("fullDocument", .Doc(move fd))
+            }
+        }
+    }
+    if !upd_json.is_empty() {
+        if (try mongoblood.bson.json_to_bson(upd_json)) is .Ok(raw) {
+            if (try mongoblood.bson.decode_doc(raw)) is .Ok(ud) {
+                ev.push("updateDescription", .Doc(move ud))
+            }
+        }
+    }
+    .Doc(move ev)
+}
+
+test "Platform [4]: Live $changeStream client over OP_MSG handles insert/update/replace/delete + crash resumeAfter!" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("mb_cdc")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let token_path = std.path.join(tmp.path(), "resume.json")
+
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let saw_resume_token = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move saw_resume_token)
+
+        let col = mongoblood.mql.MvccCollection.new_secure("orders", "_id", 32u64)
+        defer mongoblood.mql.MvccCollection.release(move col)
+        let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop_flag)
+
+        scope {
+            // Mock `mongod` Change Stream server:
+            // - Connection 1: serves batch 1 (insert 1, insert 2, updateDescription 1), then DROPS TCP on getMore!
+            // - Connection 2: asserts `resumeAfter._data == "tok-3"`, serves batch 2 (replace 2, insert 3, delete 1) + cursor.id=0!
+            let mock_mongod = fork {
+                let srt = saw_resume_token.share()
+                defer std.sync.Shared.release_mutex(move srt)
+
+                // Connection 1 (simulates crash after batch 1!)
+                if (try std.sys.Net.accept(listener)) is .Ok(c1) {
+                    defer std.sys.Net.close_quiet(move c1)
+                    let rx = std.bytes.Bytes.with_capacity(4096u64)
+                    while rx.len() < 16u64 {
+                        if (try std.sys.Net.recv_upto(c1, mut rx, 4096u64)) is .Ok(0u64) { break }
+                    }
+                    if (try mongoblood.wire.parse_header(rx.view_of())) is .Ok(h1) {
+                        while rx.len() < h1.message_len.to_u64() {
+                            let _ = try std.sys.Net.recv_upto(c1, mut rx, 4096u64)
+                        }
+                        if (try mongoblood.wire.parse_request(rx.view_of()[0..h1.message_len.to_u64()])) is .Ok(req1) {
+                            let batch1: Vec<mongoblood.bson.Value> = [
+                                make_cs_event("tok-1", "insert", 1, r#"{"_id":1,"region":"us","amt":10,"temp":"dropme"}"#),
+                                make_cs_event("tok-2", "insert", 2, r#"{"_id":2,"region":"eu","amt":20}"#),
+                                make_cs_event("tok-3", "update", 1, "", r#"{"updatedFields":{"amt":25},"removedFields":["temp"]}"#),
+                            ]
+                            let cur = mongoblood.bson.Document.new()
+                            cur.push("id", .Int64(9001))
+                            cur.push("firstBatch", .Array(move batch1))
+                            let rep = mongoblood.bson.Document.new()
+                            rep.push("cursor", .Doc(move cur))
+                            rep.push("ok", .Double(1.0))
+                            let _ = try std.sys.Net.send(c1, mongoblood.wire.encode_op_msg(10i32, req1.header.request_id, rep, "", [], true))
+                        }
+                    }
+                    // Immediately close c1 without answering getMore -> simulates crash/stepdown!
+                }
+
+                // Connection 2 (verifies client reconnected with durable `resumeAfter: {"_data":"tok-3"}`!)
+                if (try std.sys.Net.accept(listener)) is .Ok(c2) {
+                    defer std.sys.Net.close_quiet(move c2)
+                    let rx = std.bytes.Bytes.with_capacity(4096u64)
+                    while rx.len() < 16u64 {
+                        if (try std.sys.Net.recv_upto(c2, mut rx, 4096u64)) is .Ok(0u64) { break }
+                    }
+                    if (try mongoblood.wire.parse_header(rx.view_of())) is .Ok(h2) {
+                        while rx.len() < h2.message_len.to_u64() {
+                            let _ = try std.sys.Net.recv_upto(c2, mut rx, 4096u64)
+                        }
+                        if (try mongoblood.wire.parse_request(rx.view_of()[0..h2.message_len.to_u64()])) is .Ok(req2) {
+                            // Extract `pipeline[0].$changeStream.resumeAfter._data`
+                            if req2.body.get_cloned("pipeline") is .Some(.Array(ps)) && !ps.is_empty() {
+                                if ps[0u64] is .Doc(s0) {
+                                    if s0.get_cloned(r"$changeStream") is .Some(.Doc(cs)) {
+                                        if cs.get_cloned("resumeAfter") is .Some(.Doc(ra)) {
+                                            if ra.get_cloned("_data") is .Some(.Str(td)) {
+                                                std.sync.Shared.with_mutex(srt) { mut s => s = td.clone() }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let batch2: Vec<mongoblood.bson.Value> = [
+                                make_cs_event("tok-4", "replace", 2, r#"{"_id":2,"region":"eu","amt":50}"#),
+                                make_cs_event("tok-5", "insert", 3, r#"{"_id":3,"region":"us","amt":70}"#),
+                                make_cs_event("tok-6", "delete", 1, ""),
+                            ]
+                            let pbt = mongoblood.bson.Document.new()
+                            pbt.push("_data", .Str("tok-6-final"))
+                            let cur = mongoblood.bson.Document.new()
+                            cur.push("id", .Int64(0)) // clean end of stream
+                            cur.push("firstBatch", .Array(move batch2))
+                            cur.push("postBatchResumeToken", .Doc(move pbt))
+                            let rep = mongoblood.bson.Document.new()
+                            rep.push("cursor", .Doc(move cur))
+                            rep.push("ok", .Double(1.0))
+                            let _ = try std.sys.Net.send(c2, mongoblood.wire.encode_op_msg(20i32, req2.header.request_id, rep, "", [], true))
+                        }
+                    }
+                }
+            }
+            defer std.tasks.Task.cancel(move mock_mongod)
+
+            let cs_cfg = mongoblood.cdc.ChangeStreamConfig {
+                upstream_host: "127.0.0.1",
+                upstream_port: port,
+                database: "prod",
+                collection: "orders",
+                resume_token_path: token_path.clone(),
+                use_checksum: true,
+                max_reconnects: 3u64,
+                reconnect_backoff_ms: 10u64,
+            }
+            let stats = mongoblood.cdc.tail_change_stream(col, cs_cfg, stop_flag, .None)?
+
+            // Verify exact crash-recovery & event application!
+            assert stats.reconnects == 1u64
+            assert stats.inserts == 3u64
+            assert stats.updates == 1u64
+            assert stats.replaces == 1u64
+            assert stats.deletes == 1u64
+            assert stats.resume_tokens_saved >= 2u64
+        }
+
+        // Verify mock mongod received exact durable `resumeAfter._data == "tok-3"` on reconnect!
+        let got_tok = std.sync.Shared.with_mutex(saw_resume_token) { mut s => s.clone() }
+        assert got_tok == "tok-3"
+
+        // Verify final durable resume token on disk is `"tok-6-final"`!
+        let disk_tok = mongoblood.cdc.load_resume_token_fs(token_path)?
+        assert disk_tok is .Some(_)
+        if disk_tok is .Some(dt) {
+            assert dt.get_cloned("_data") == .Some(.Str("tok-6-final"))
+        }
+
+        // Compact & query MVCC collection: _id=1 deleted, _id=2 amt=50, _id=3 amt=70 -> cnt=2, total=120!
+        let _ = col.compact_once(true)
+        assert col.find_by_id(.Int64(1)) is .None
+        let pipe = mongoblood.mql.parse_pipeline_json(r#"[{"$group":{"_id":null,"cnt":{"$sum":1},"total":{"$sum":"$amt"}}}]"#)?
+        let (rows, _) = col.aggregate_mvcc(pipe.view_of())?
+        assert rows.len() == 1u64
+        assert rows[0u64].get_cloned("cnt") == .Some(.Int64(2))
+        assert rows[0u64].get_cloned("total") == .Some(.Int64(120))
+    }
+}
+
+// ============================================================================
+// Test 5: Live Smart OP_MSG Proxy Router (OLTP -> mongod, OLAP -> MongoBlood MVCC)
+// ============================================================================
+
+test "Platform [5]: Smart OP_MSG Proxy Router forwards CRUD to upstream mongod and accelerates OLAP on MongoBlood" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Start upstream mock `mongod` using our standard OP_MSG server!
+        let upstream_db = mongoblood.mql.Database.new_secure("upstream_mongod")
+        let shared_up = std.sync.Shared.new_mutex(move upstream_db)
+        defer std.sync.Shared.release_mutex(move shared_up)
+
+        let up_listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move up_listener)
+        let up_port = std.sys.Net.local_port(up_listener)?
+
+        // 2. Start Smart HTAP Proxy listening on its own ephemeral port!
+        let proxy_listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move proxy_listener)
+        let proxy_port = std.sys.Net.local_port(proxy_listener)?
+
+        let mvcc_db = mongoblood.mql.MvccDatabase.new_secure("prod", 4u64)
+        defer mongoblood.mql.MvccDatabase.release(move mvcc_db)
+        let metrics = mongoblood.wire.ProxyMetrics.new()
+        defer mongoblood.wire.ProxyMetrics.release(move metrics)
+
+        let pcfg = mongoblood.wire.ProxyConfig {
+            upstream_host: "127.0.0.1",
+            upstream_port: up_port,
+            server: mongoblood.wire.ServerConfig {
+                read_timeout_ns: 5_000_000_000u64,
+                auth_token: .Some(std.Redacted.new("proxy-key")),
+            },
+            mirror_writes_inline: true,
+            parallel_olap: true,
+        }
+
+        let proxy_init: std.sync.Channel<(mongoblood.mql.MvccDatabase, mongoblood.wire.ProxyMetrics)> = std.sync.Channel.new(1u64)
+        defer std.sync.Channel.close_drain(move proxy_init) { move pair =>
+            let (d, m) = move pair
+            mongoblood.mql.MvccDatabase.release(move d)
+            mongoblood.wire.ProxyMetrics.release(move m)
+        }
+        match proxy_init.try_send((mvcc_db.share(), metrics.share())) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                let (d, m) = move item
+                mongoblood.mql.MvccDatabase.release(move d)
+                mongoblood.wire.ProxyMetrics.release(move m)
+            }
+        }
+
+        scope {
+            // Upstream `mongod` worker
+            let up_task = fork {
+                let sdb = shared_up.share()
+                defer std.sync.Shared.release_mutex(move sdb)
+                if (try std.sys.Net.accept(up_listener)) is .Ok(cfd) {
+                    mongoblood.wire.handle_connection_shared(sdb, move cfd, mongoblood.wire.ServerConfig {
+                        read_timeout_ns: 5_000_000_000u64,
+                    })
+                }
+            }
+            defer std.tasks.Task.cancel(move up_task)
+
+            // Smart Proxy worker
+            let px_task = fork {
+                if (try proxy_init.recv()) is .Ok(pair) {
+                    let (pdb, pm) = move pair
+                    defer mongoblood.mql.MvccDatabase.release(move pdb)
+                    defer mongoblood.wire.ProxyMetrics.release(move pm)
+                    if (try std.sys.Net.accept(proxy_listener)) is .Ok(cfd) {
+                        mongoblood.wire.handle_proxy_connection(pdb, move cfd, pcfg, pm)
+                    }
+                }
+            }
+            defer std.tasks.Task.cancel(move px_task)
+
+            // Connect real `OpMsgClient` to the Smart Proxy!
+            let cli = mongoblood.cdc.OpMsgClient.connect("127.0.0.1", proxy_port, true, 5_000_000_000u64)?
+            defer mongoblood.cdc.OpMsgClient.close(move cli)
+
+            // 5a. Handshake + constant-time auth handled locally at proxy!
+            let hello_cmd = mongoblood.bson.Document.new()
+            hello_cmd.push("hello", .Int32(1i32))
+            let hello_rep = cli.send_command(hello_cmd, "admin")?
+            assert hello_rep.get_cloned("authRequired") == .Some(.Bool(true))
+            cli.authenticate_token(std.Redacted.new("proxy-key"), "admin")?
+
+            // 5b. OLTP `insert` -> forwarded to upstream `mongod` (+ mirrored into MVCC)!
+            let ins_doc = mongoblood.bson.decode_doc(mongoblood.bson.json_to_bson(
+                r#"{"insert":"orders","documents":[{"_id":1,"region":"us","amt":100},{"_id":2,"region":"us","amt":200},{"_id":3,"region":"eu","amt":50}]}"#
+            )?)?
+            let ins_rep = cli.send_command(ins_doc, "prod")?
+            assert ins_rep.get_cloned("n") == .Some(.Int64(3))
+
+            // 5c. OLTP point `find` -> forwarded to upstream `mongod`!
+            let find_doc = mongoblood.bson.decode_doc(mongoblood.bson.json_to_bson(
+                r#"{"find":"orders","filter":{"_id":2}}"#
+            )?)?
+            let find_rep = cli.send_command(find_doc, "prod")?
+            let .Some(.Doc(fcur)) = find_rep.get_cloned("cursor") else { assert false; return }
+            let .Some(.Array(fbatch)) = fcur.get_cloned("firstBatch") else { assert false; return }
+            assert fbatch.len() == 1u64
+
+            // 5d. Trigger MVCC compaction via proxy!
+            let cmp_doc = mongoblood.bson.Document.new()
+            cmp_doc.push("compact", .Str("orders"))
+            let cmp_rep = cli.send_command(cmp_doc, "prod")?
+            assert cmp_rep.get_cloned("compactedRows") == .Some(.Int64(3))
+
+            // 5e. OLAP `aggregate` -> accelerated directly on MongoBlood MVCC F3V engine!
+            let agg_doc = mongoblood.bson.decode_doc(mongoblood.bson.json_to_bson(
+                r#"{"aggregate":"orders","pipeline":[{"$group":{"_id":"$region","total":{"$sum":"$amt"}}},{"$sort":{"total":-1}}]}"#
+            )?)?
+            let agg_rep = cli.send_command(agg_doc, "prod")?
+            let .Some(.Doc(acur)) = agg_rep.get_cloned("cursor") else { assert false; return }
+            let .Some(.Array(abatch)) = acur.get_cloned("firstBatch") else { assert false; return }
+            assert abatch.len() == 2u64
+            let .Doc(top) = abatch[0u64] else { assert false; return }
+            assert top.get_cloned("_id") == .Some(.Str("us"))
+            assert top.get_cloned("total") == .Some(.Int64(300))
+
+            // 5f. OLAP `explain` confirms MongoBlood vectorized routing!
+            let exp_doc = mongoblood.bson.decode_doc(mongoblood.bson.json_to_bson(
+                r#"{"explain":"orders","pipeline":[{"$group":{"_id":"$region","total":{"$sum":"$amt"}}}]}"#
+            )?)?
+            let exp_rep = cli.send_command(exp_doc, "prod")?
+            assert exp_rep.get_cloned("routedTo") == .Some(.Str("MongoBloodOlap"))
+            assert exp_rep.get_cloned("strategy") == .Some(.Str("HtapVectorizedDictGroupBy"))
+
+            // 5g. `aggregate` pinned to `$readPreference: primary` -> routed to upstream `mongod`!
+            let prim_doc = mongoblood.bson.decode_doc(mongoblood.bson.json_to_bson(
+                r#"{"aggregate":"orders","pipeline":[{"$group":{"_id":null,"cnt":{"$sum":1}}}],"$readPreference":{"mode":"primary"}}"#
+            )?)?
+            let prim_rep = cli.send_command(prim_doc, "prod")?
+            assert prim_rep.get_cloned("ok") == .Some(.Double(1.0))
+
+            // 5h. Live `mvccStats` verifies exact split routing counters!
+            let stats_cmd = mongoblood.bson.Document.new()
+            stats_cmd.push("mvccStats", .Str("orders"))
+            let st_rep = cli.send_command(stats_cmd, "prod")?
+            assert st_rep.get_cloned("oltpForwarded") == .Some(.Int64(3))    // insert + find + primary-pinned agg
+            assert st_rep.get_cloned("olapAccelerated") == .Some(.Int64(2))  // aggregate + explain
+            assert st_rep.get_cloned("snapshotVersion") == .Some(.Int64(1))
+            assert st_rep.get_cloned("compactedRows") == .Some(.Int64(3))
+        }
+    }
+}

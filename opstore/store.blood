@@ -1,0 +1,622 @@
+/// Ultra-fast Operational BSON Document Store (Hot OLTP Tier of MongoBlood).
+///
+/// Design highlights:
+/// - Contiguous raw BSON byte slab (`slab: Vec<u8>`) with 16-byte `DocSlot` metadata:
+///   zero per-document heap overhead, cache-friendly sequential scans, zero-copy `BsonView` slices.
+/// - Primary `_id` hash index (`Map<Vec<u8>, u32>`) with zero-alloc `index_of_slice_opt` point lookups.
+/// - Dual secondary index engines:
+///   * `BitmapIndex` (`bitmap.Roaring` postings lists): sub-microsecond `$eq`, `$in`, and multi-index
+///     `$and` intersection using SIMD Roaring bitmap operations.
+///   * `RangeIndex` (order-preserving canonical BSON keys + binary search): O(log N + K) range queries
+///     (`$gt`, `$gte`, `$lt`, `$lte`) returning `bitmap.Roaring` selection bitmaps.
+/// - Real-time HTAP Delta Tracking: tracks `compacted_up_to` and `compacted_tombstones` (`Roaring`)
+///   so live operational inserts/updates/deletes are immediately reflected alongside compacted F3V segments.
+namespace mongoblood.opstore
+
+@derive(Eq, Show)
+pub enum StoreError {
+    DuplicateKey { id: str }
+    DocumentTooLarge { len: u64, max: u64 }
+    InvalidDocument { reason: str }
+    NotFound
+    IndexExists { name: str }
+}
+
+/// Derive a per-instance SipHash key from the monotonic nanosecond clock for pure contexts
+/// (for network servers, prefer `random_sip_key()` backed by OS CSPRNG `std.sys.Random`).
+@overflow(wrap)
+pub fn fresh_sip_key() -> std.crypto.SipKey {
+    let t = std.perf.now_ns()
+    let k0 = std.hash.mix64(t ^ 0x9E37_79B9_7F4A_7C15u64)
+    let k1 = std.hash.mix64(k0 ^ 0xBF58_476D_1CE4_E5B9u64)
+    let b: [u8; 16] = [
+        (k0 & 0xFFu64).to_u8(), ((k0 >> 8u64) & 0xFFu64).to_u8(),
+        ((k0 >> 16u64) & 0xFFu64).to_u8(), ((k0 >> 24u64) & 0xFFu64).to_u8(),
+        ((k0 >> 32u64) & 0xFFu64).to_u8(), ((k0 >> 40u64) & 0xFFu64).to_u8(),
+        ((k0 >> 48u64) & 0xFFu64).to_u8(), ((k0 >> 56u64) & 0xFFu64).to_u8(),
+        (k1 & 0xFFu64).to_u8(), ((k1 >> 8u64) & 0xFFu64).to_u8(),
+        ((k1 >> 16u64) & 0xFFu64).to_u8(), ((k1 >> 24u64) & 0xFFu64).to_u8(),
+        ((k1 >> 32u64) & 0xFFu64).to_u8(), ((k1 >> 40u64) & 0xFFu64).to_u8(),
+        ((k1 >> 48u64) & 0xFFu64).to_u8(), ((k1 >> 56u64) & 0xFFu64).to_u8(),
+    ]
+    std.crypto.SipKey.from_bytes(b)
+}
+
+/// Cryptographically random SipHash key backed by OS entropy (`std.sys.Random`).
+pub fn random_sip_key() -> std.crypto.SipKey needs { std.sys.Random } {
+    std.crypto.SipKey.random() catch { _ => fresh_sip_key() }
+}
+
+@derive(Copy, Eq, Show)
+pub enum IndexKind {
+    /// Roaring bitmap inverted index (best for `$eq`, `$in`, multi-predicate `$and` intersections).
+    Bitmap
+    /// Order-preserving sorted range index (best for `$gt`, `$gte`, `$lt`, `$lte`, sorted scans).
+    Range
+}
+
+@derive(Copy, Eq, Show)
+pub struct DocSlot {
+    pub offset: u64
+    pub len: u32
+    pub alive: bool
+}
+
+/// HashDoS-resistant inverted Roaring-bitmap secondary index on a single BSON field path.
+pub struct BitmapIndex {
+    pub name: str
+    pub field_path: str
+    pub postings: std.SecureMap<Vec<u8>, bitmap.Roaring>
+}
+
+pub fn BitmapIndex.new(name: str, field_path: str) -> BitmapIndex {
+    BitmapIndex.with_key(name, field_path, fresh_sip_key())
+}
+
+pub fn BitmapIndex.with_key(name: str, field_path: str, key: std.crypto.SipKey) -> BitmapIndex {
+    BitmapIndex {
+        name: name.clone(),
+        field_path: field_path.clone(),
+        postings: std.SecureMap.with_key<Vec<u8>, bitmap.Roaring>(key),
+    }
+}
+
+pub fn BitmapIndex.insert_key(mut idx: BitmapIndex, key: [u8], doc_id: u32) {
+    match idx.postings.index_of_slice_opt(key) {
+        .Some(slot) => {
+            idx.postings.with_value_mut(slot) { mut r =>
+                let _ = r.insert(doc_id)
+            }
+        }
+        .None => {
+            let r = bitmap.Roaring.new()
+            let _ = r.insert(doc_id)
+            idx.postings.insert(key.to_vec(), move r)
+        }
+    }
+}
+
+pub fn BitmapIndex.remove_key(mut idx: BitmapIndex, key: [u8], doc_id: u32) {
+    if idx.postings.index_of_slice_opt(key) is .Some(slot) {
+        idx.postings.with_value_mut(slot) { mut r =>
+            let _ = r.remove(doc_id)
+        }
+    }
+}
+
+pub fn BitmapIndex.lookup_slot(idx: BitmapIndex, key: [u8]) -> Option<u64> {
+    idx.postings.index_of_slice_opt(key)
+}
+
+pub fn BitmapIndex.lookup_eq(idx: BitmapIndex, key: [u8]) -> Option<bitmap.Roaring> {
+    let .Some(slot) = idx.postings.index_of_slice_opt(key) else { return .None }
+    .Some(idx.postings.values_view()[slot].clone())
+}
+
+/// Zero-copy intersection of an existing `Roaring` bitmap with a bitmap index posting list.
+pub fn BitmapIndex.intersect_eq(idx: BitmapIndex, key: [u8], mut acc: bitmap.Roaring) {
+    match idx.postings.index_of_slice_opt(key) {
+        .Some(slot) => acc.intersection_with(idx.postings.values_view()[slot])
+        .None => acc.clear()
+    }
+}
+
+pub fn BitmapIndex.lookup_in(idx: BitmapIndex, keys: Vec<Vec<u8>>) -> bitmap.Roaring {
+    let out = bitmap.Roaring.new()
+    for i in 0..keys.len() {
+        if idx.postings.index_of_slice_opt(keys[i]) is .Some(slot) {
+            out.union_with(idx.postings.values_view()[slot])
+        }
+    }
+    out
+}
+
+/// Entry in an order-preserving sorted range index.
+pub struct RangeEntry {
+    pub key: Vec<u8>
+    pub doc_id: u32
+}
+
+/// Order-preserving sorted range index supporting `$eq`, `$gt`, `$gte`, `$lt`, `$lte`.
+pub struct RangeIndex {
+    pub name: str
+    pub field_path: str
+    pub entries: Vec<RangeEntry>
+    pub sorted: bool
+}
+
+pub fn RangeIndex.new(name: str, field_path: str) -> RangeIndex {
+    RangeIndex {
+        name: name.clone(),
+        field_path: field_path.clone(),
+        entries: [],
+        sorted: true,
+    }
+}
+
+pub fn RangeIndex.insert_key(mut idx: RangeIndex, key: [u8], doc_id: u32) {
+    if !idx.entries.is_empty() && idx.sorted {
+        let last = idx.entries.len() - 1u64
+        let c = std.bytes.cmp(idx.entries[last].key, key)
+        if c == .Greater || (c == .Equal && idx.entries[last].doc_id > doc_id) {
+            idx.sorted = false
+        }
+    }
+    idx.entries.push(RangeEntry { key: key.to_vec(), doc_id })
+}
+
+pub fn RangeIndex.ensure_sorted(mut idx: RangeIndex) {
+    if idx.sorted { return }
+    idx.entries.sort_by { a, b =>
+        let c = std.bytes.cmp(a.key, b.key)
+        if c != .Equal { c } else { a.doc_id.cmp(b.doc_id) }
+    }
+    idx.sorted = true
+}
+
+/// Lower bound: first index `i` where `entries[i].key >= target`.
+priv fn lower_bound(entries: [RangeEntry], target: [u8]) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if std.bytes.cmp(entries[mid].key, target) == .Less {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Upper bound: first index `i` where `entries[i].key > target`.
+priv fn upper_bound(entries: [RangeEntry], target: [u8]) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if std.bytes.cmp(entries[mid].key, target) != .Greater {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Range lookup over `[lo_key, hi_key]` with configurable inclusivity, filtered by `live_ids`.
+pub fn RangeIndex.lookup_range(
+    mut idx: RangeIndex,
+    lo_key: Option<Vec<u8>>,
+    lo_inclusive: bool,
+    hi_key: Option<Vec<u8>>,
+    hi_inclusive: bool,
+    live_ids: bitmap.Roaring,
+) -> bitmap.Roaring {
+    idx.ensure_sorted()
+    let es = idx.entries.view_of()
+    let start: u64 = match lo_key {
+        .None => 0u64
+        .Some(k) => if lo_inclusive { lower_bound(es, k) } else { upper_bound(es, k) }
+    }
+    let end: u64 = match hi_key {
+        .None => es.len()
+        .Some(k) => if hi_inclusive { upper_bound(es, k) } else { lower_bound(es, k) }
+    }
+    let out = bitmap.Roaring.new()
+    if start >= end { return out }
+    for i in start..end {
+        let did = es[i].doc_id
+        if live_ids.contains(did) {
+            let _ = out.insert(did)
+        }
+    }
+    out
+}
+
+/// Operational BSON Document Store (Hot Row-Store + HashDoS-Safe Indexes + HTAP Delta Tracker).
+pub struct OpStore {
+    pub name: str
+    pub hash_key: std.crypto.SipKey
+    pub slab: std.bytes.Bytes
+    pub slots: Vec<DocSlot>
+    pub live_ids: bitmap.Roaring
+    /// Keyed SipHash-1-3 primary `_id` index (immune to HashDoS).
+    pub id_index: std.SecureMap<Vec<u8>, u32>
+    /// Fast-path direct keyed SipHash-1-3 integer `_id` hash index (zero key-encoding overhead!).
+    pub id_i64_index: std.SecureMap<i64, u32>
+    pub bitmap_indexes: Vec<BitmapIndex>
+    pub range_indexes: Vec<RangeIndex>
+    pub next_auto_id: i64
+    /// Documents with `doc_id < compacted_up_to` have been flushed into F3V columnar segments.
+    pub compacted_up_to: u32
+    /// Compacted doc_ids that were updated or deleted after compaction (masked out during analytics).
+    pub compacted_tombstones: bitmap.Roaring
+    /// Reusable scratch buffer for canonical key encoding (avoids per-lookup heap allocs).
+    pub key_scratch: std.bytes.Bytes
+}
+
+pub fn OpStore.new(name: str) -> OpStore {
+    OpStore.with_key(name, fresh_sip_key())
+}
+
+/// Construct an `OpStore` seeded with OS CSPRNG (`std.sys.Random`) for production servers.
+pub fn OpStore.new_secure(name: str) -> OpStore needs { std.sys.Random } {
+    OpStore.with_key(name, random_sip_key())
+}
+
+pub fn OpStore.with_key(name: str, key: std.crypto.SipKey) -> OpStore {
+    OpStore {
+        name: name.clone(),
+        hash_key: key.clone(),
+        slab: std.bytes.Bytes.with_capacity(65_536u64),
+        slots: Vec.with_capacity<DocSlot>(1024u64),
+        live_ids: bitmap.Roaring.new(),
+        id_index: std.SecureMap.with_key_and_capacity<Vec<u8>, u32>(key.clone(), 1024u64),
+        id_i64_index: std.SecureMap.with_key_and_capacity<i64, u32>(key, 1024u64),
+        bitmap_indexes: [],
+        range_indexes: [],
+        next_auto_id: 1i64,
+        compacted_up_to: 0u32,
+        compacted_tombstones: bitmap.Roaring.new(),
+        key_scratch: std.bytes.Bytes.with_capacity(64u64),
+    }
+}
+
+pub fn OpStore.live_count(s: OpStore) -> u64 {
+    s.live_ids.len()
+}
+
+pub fn OpStore.total_slots(s: OpStore) -> u64 {
+    s.slots.len()
+}
+
+pub fn OpStore.delta_count(s: OpStore) -> u64 {
+    let total = s.slots.len().to_u32()
+    if total <= s.compacted_up_to { return 0u64 }
+    s.live_ids.range_cardinality(s.compacted_up_to.to_u64(), total.to_u64())
+}
+
+/// Zero-copy raw BSON slice for a live document ID.
+@inline(always)
+pub fn OpStore.doc_bytes(s: OpStore, doc_id: u32) -> Option<[u8]> {
+    let idx = doc_id.to_u64()
+    if idx >= s.slots.len() { return .None }
+    let slot = s.slots[idx]
+    if !slot.alive { return .None }
+    .Some(s.slab.view_of()[slot.offset..slot.offset + slot.len.to_u64()])
+}
+
+/// O(1) zero-copy primary `_id` point lookup returning `Option<u32>`.
+pub fn OpStore.find_by_id_value(mut s: OpStore, id: mongoblood.bson.Value) -> Option<u32> {
+    match id {
+        .Int64(n) => return s.find_by_id_i64(n)
+        .Int32(n) => return s.find_by_id_i64(n.to_i64())
+        _ => {}
+    }
+    s.key_scratch.clear()
+    mongoblood.bson.encode_canonical_key(id, mut s.key_scratch)
+    let .Some(slot) = s.id_index.index_of_slice_opt(s.key_scratch.view_of()) else { return .None }
+    let did = s.id_index.values_view()[slot]
+    if s.slots[did.to_u64()].alive { .Some(did) } else { .None }
+}
+
+/// O(1) direct integer `_id` lookup (keyed SipHash-1-3, ZERO allocations, ZERO key encoding!).
+@inline(always)
+pub fn OpStore.find_by_id_i64(mut s: OpStore, id: i64) -> Option<u32> {
+    let .Some(did) = s.id_i64_index.get_cloned(id) else { return .None }
+    if s.slots[did.to_u64()].alive { .Some(did) } else { .None }
+}
+
+/// O(1) primary `_id` lookup by `str` (zero allocations!).
+@inline(always)
+pub fn OpStore.find_by_id_str(mut s: OpStore, id: str) -> Option<u32> {
+    s.key_scratch.clear()
+    s.key_scratch.push_byte(4u8)
+    s.key_scratch.push_str(id)
+    let .Some(slot) = s.id_index.index_of_slice_opt(s.key_scratch.view_of()) else { return .None }
+    let did = s.id_index.values_view()[slot]
+    if s.slots[did.to_u64()].alive { .Some(did) } else { .None }
+}
+
+/// Insert a raw BSON document into the operational store.
+/// If `_id` is missing, prepends an auto-generated `_id: Int64`.
+/// Returns the assigned internal `doc_id: u32`.
+pub fn OpStore.insert_raw(mut s: OpStore, raw_bson: [u8]) -> u32 fails { StoreError } {
+    if raw_bson.len() < 5u64 {
+        fail .InvalidDocument { reason: "BSON shorter than 5 bytes" }
+    }
+    if raw_bson.len() > mongoblood.bson.MAX_BSON_DOC_SIZE {
+        fail .DocumentTooLarge { len: raw_bson.len(), max: mongoblood.bson.MAX_BSON_DOC_SIZE }
+    }
+    let declared = std.bytes.load_i32_le(raw_bson, 0u64)
+    if declared < 5i32 || declared.to_u64() != raw_bson.len() || raw_bson[raw_bson.len() - 1u64] != 0u8 {
+        fail .InvalidDocument { reason: "malformed BSON framing" }
+    }
+
+    // Check if `_id` is present; if not, prepend auto `_id`.
+    let has_id = mongoblood.bson.find_field_raw(raw_bson, "_id")
+    match has_id {
+        .Some(rf) => {
+            if rf.tag == mongoblood.bson.TAG_INT64 || rf.tag == mongoblood.bson.TAG_INT32 {
+                let id_n = if rf.tag == mongoblood.bson.TAG_INT64 {
+                    std.bytes.load_i64_le(raw_bson, rf.val_start)
+                } else {
+                    std.bytes.load_i32_le(raw_bson, rf.val_start).to_i64()
+                }
+                if s.id_i64_index.get_cloned(id_n) is .Some(existing_did) {
+                    if s.slots[existing_did.to_u64()].alive {
+                        fail .DuplicateKey { id: "_id already exists" }
+                    }
+                }
+                let doc_id = s.slots.len().to_u32()
+                let off = s.slab.len()
+                s.slab.push_bytes(raw_bson)
+                s.slots.push(DocSlot { offset: off, len: raw_bson.len().to_u32(), alive: true })
+                let _ = s.live_ids.insert(doc_id)
+                s.id_i64_index.insert(id_n, doc_id)
+                index_new_doc(mut s, doc_id, off, raw_bson.len())
+                return doc_id
+            }
+            s.key_scratch.clear()
+            mongoblood.bson.encode_raw_key(raw_bson, rf, mut s.key_scratch)
+            if s.id_index.index_of_slice_opt(s.key_scratch.view_of()) is .Some(existing_slot) {
+                let existing_did = s.id_index.values_view()[existing_slot]
+                if s.slots[existing_did.to_u64()].alive {
+                    fail .DuplicateKey { id: "_id already exists" }
+                }
+            }
+            let doc_id = s.slots.len().to_u32()
+            let off = s.slab.len()
+            s.slab.push_bytes(raw_bson)
+            s.slots.push(DocSlot { offset: off, len: raw_bson.len().to_u32(), alive: true })
+            let _ = s.live_ids.insert(doc_id)
+            let id_key = s.key_scratch.view_of().to_vec()
+            s.id_index.insert(move id_key, doc_id)
+            index_new_doc(mut s, doc_id, off, raw_bson.len())
+            doc_id
+        }
+        .None => {
+            let auto_id = s.next_auto_id
+            s.next_auto_id += 1i64
+            // Build BSON with `_id` prepended + existing element bytes (raw_bson[4..len-1])
+            let bw = mongoblood.bson.BsonWriter.with_capacity(raw_bson.len() + 16u64)
+            let start = bw.begin_doc()
+            bw.push_i64("_id", auto_id)
+            bw.buf.push_bytes(raw_bson[4u64..raw_bson.len() - 1u64])
+            bw.end_doc(start)
+            let with_id = bw.into_vec()
+            let doc_id = s.slots.len().to_u32()
+            let off = s.slab.len()
+            let blen = with_id.len()
+            s.slab.push_bytes(with_id)
+            s.slots.push(DocSlot { offset: off, len: blen.to_u32(), alive: true })
+            let _ = s.live_ids.insert(doc_id)
+            s.id_i64_index.insert(auto_id, doc_id)
+            index_new_doc(mut s, doc_id, off, blen)
+            doc_id
+        }
+    }
+}
+
+/// Insert an owned `Document`.
+pub fn OpStore.insert_doc(mut s: OpStore, doc: mongoblood.bson.Document) -> u32 fails { StoreError } {
+    let raw = mongoblood.bson.encode_doc(doc)
+    s.insert_raw(raw)?
+}
+
+/// Insert a JSON object string directly into the operational store.
+pub fn OpStore.insert_json(mut s: OpStore, json: [u8]) -> u32 fails { StoreError } {
+    let raw = mongoblood.bson.json_to_bson(json) catch {
+        e => fail .InvalidDocument { reason: "$e" }
+    }
+    s.insert_raw(raw)?
+}
+
+/// Delete a document by internal `doc_id`. Maintains indexes & HTAP compaction tombstones.
+pub fn OpStore.delete_by_doc_id(mut s: OpStore, doc_id: u32) -> bool {
+    let idx = doc_id.to_u64()
+    if idx >= s.slots.len() || !s.slots[idx].alive { return false }
+    let off = s.slots[idx].offset
+    let dlen = s.slots[idx].len.to_u64()
+    // Remove from bitmap indexes
+    let kb = std.bytes.Bytes.with_capacity(32u64)
+    for bi in 0..s.bitmap_indexes.len() {
+        let doc_slice = s.slab.view_of()[off..off + dlen]
+        let path: view str = s.bitmap_indexes[bi].field_path
+        if mongoblood.bson.find_path_raw(doc_slice, path) is .Some(rf) {
+            kb.clear()
+            mongoblood.bson.encode_raw_key(doc_slice, rf, mut kb)
+            s.bitmap_indexes[bi].remove_key(kb.view_of(), doc_id)
+        }
+    }
+    s.slots[idx].alive = false
+    let _ = s.live_ids.remove(doc_id)
+    if doc_id < s.compacted_up_to {
+        let _ = s.compacted_tombstones.insert(doc_id)
+    }
+    true
+}
+
+/// Replace an existing document by `_id` (MVCC append-only update: tombstones old slot,
+/// appends new BSON to delta tail so HTAP analytics see the update immediately).
+pub fn OpStore.replace_by_id(mut s: OpStore, id: mongoblood.bson.Value, new_raw_bson: [u8]) -> u32 fails { StoreError } {
+    let .Some(old_did) = s.find_by_id_value(id) else { fail .NotFound }
+    let _ = s.delete_by_doc_id(old_did)
+    s.insert_raw(new_raw_bson)?
+}
+
+/// Delete a document by `_id`.
+pub fn OpStore.delete_by_id(mut s: OpStore, id: mongoblood.bson.Value) -> bool {
+    let .Some(did) = s.find_by_id_value(id) else { return false }
+    s.delete_by_doc_id(did)
+}
+
+/// Create a secondary index (Bitmap or Range) and backfill all existing live documents.
+pub fn OpStore.create_index(mut s: OpStore, name: str, field_path: str, kind: IndexKind) fails { StoreError } {
+    for i in 0..s.bitmap_indexes.len() {
+        if s.bitmap_indexes[i].name == name { fail .IndexExists { name: name.clone() } }
+    }
+    for i in 0..s.range_indexes.len() {
+        if s.range_indexes[i].name == name { fail .IndexExists { name: name.clone() } }
+    }
+    let kb = std.bytes.Bytes.with_capacity(64u64)
+    match kind {
+        .Bitmap => {
+            let bidx = BitmapIndex.with_key(name, field_path, s.hash_key.clone())
+            for i in 0..s.slots.len() {
+                let slot = s.slots[i]
+                if !slot.alive { continue }
+                let doc_slice = s.slab.view_of()[slot.offset..slot.offset + slot.len.to_u64()]
+                if mongoblood.bson.find_path_raw(doc_slice, field_path) is .Some(rf) {
+                    kb.clear()
+                    mongoblood.bson.encode_raw_key(doc_slice, rf, mut kb)
+                    bidx.insert_key(kb.view_of(), i.to_u32())
+                }
+            }
+            s.bitmap_indexes.push(move bidx)
+        }
+        .Range => {
+            let ridx = RangeIndex.new(name, field_path)
+            for i in 0..s.slots.len() {
+                let slot = s.slots[i]
+                if !slot.alive { continue }
+                let doc_slice = s.slab.view_of()[slot.offset..slot.offset + slot.len.to_u64()]
+                if mongoblood.bson.find_path_raw(doc_slice, field_path) is .Some(rf) {
+                    kb.clear()
+                    mongoblood.bson.encode_raw_key(doc_slice, rf, mut kb)
+                    ridx.insert_key(kb.view_of(), i.to_u32())
+                }
+            }
+            ridx.ensure_sorted()
+            s.range_indexes.push(move ridx)
+        }
+    }
+}
+
+/// Find bitmap index index-position for `field_path`.
+pub fn OpStore.find_bitmap_index(s: OpStore, field_path: str) -> Option<u64> {
+    for i in 0..s.bitmap_indexes.len() {
+        if s.bitmap_indexes[i].field_path == field_path { return .Some(i) }
+    }
+    .None
+}
+
+/// Find range index position for `field_path`.
+pub fn OpStore.find_range_index(s: OpStore, field_path: str) -> Option<u64> {
+    for i in 0..s.range_indexes.len() {
+        if s.range_indexes[i].field_path == field_path { return .Some(i) }
+    }
+    .None
+}
+
+/// Advance the HTAP compaction watermark up to `s.slots.len()`.
+pub fn OpStore.mark_compacted(mut s: OpStore) -> u32 {
+    let prev = s.compacted_up_to
+    s.compacted_up_to = s.slots.len().to_u32()
+    prev
+}
+
+/// Detached immutable copy of live uncompacted raw BSON documents captured briefly under the OLTP lock.
+/// Allows background compaction and concurrent OLAP delta folding to execute with ZERO locks held!
+pub struct DetachedBatch {
+    pub slab: Vec<u8>
+    /// Each tuple is `(real_doc_id, offset_in_slab, byte_len)`.
+    pub docs: Vec<(u32, u64, u32)>
+    pub from_doc_id: u32
+    pub to_doc_id: u32
+}
+
+/// Capture all live documents in `[from_doc_id, s.slots.len())` into a detached buffer.
+pub fn OpStore.capture_delta(s: OpStore, from_doc_id: u32) -> DetachedBatch {
+    let start = from_doc_id.to_u64()
+    let end = s.slots.len()
+    if start >= end {
+        return DetachedBatch { slab: [], docs: [], from_doc_id, to_doc_id: end.to_u32() }
+    }
+    let total_bytes: u64 = 0u64
+    let live_cnt: u64 = 0u64
+    for i in start..end {
+        let slot = s.slots[i]
+        if slot.alive {
+            live_cnt += 1u64
+            total_bytes += slot.len.to_u64()
+        }
+    }
+    let slab = Vec.with_capacity<u8>(total_bytes)
+    let docs = Vec.with_capacity<(u32, u64, u32)>(live_cnt)
+    let src = s.slab.view_of()
+    for i in start..end {
+        let slot = s.slots[i]
+        if !slot.alive { continue }
+        let off = slab.len()
+        let dlen = slot.len.to_u64()
+        let slice = src[slot.offset..slot.offset + dlen]
+        for b in slice { slab.push(b) }
+        docs.push((i.to_u32(), off, slot.len))
+    }
+    DetachedBatch {
+        slab: move slab,
+        docs: move docs,
+        from_doc_id,
+        to_doc_id: end.to_u32(),
+    }
+}
+
+/// Commit a completed background compaction range `[from_doc_id, to_doc_id)`:
+/// records tombstones for any rows deleted or replaced concurrently while the segment was building,
+/// then advances `compacted_up_to`.
+pub fn OpStore.commit_compaction_watermark(mut s: OpStore, from_doc_id: u32, to_doc_id: u32) {
+    let limit = std.num.min(to_doc_id.to_u64(), s.slots.len())
+    for i in from_doc_id.to_u64()..limit {
+        if !s.slots[i].alive {
+            let _ = s.compacted_tombstones.insert(i.to_u32())
+        }
+    }
+    if to_doc_id > s.compacted_up_to {
+        s.compacted_up_to = to_doc_id
+    }
+}
+
+priv fn index_new_doc(mut s: OpStore, doc_id: u32, off: u64, dlen: u64) {
+    if s.bitmap_indexes.is_empty() && s.range_indexes.is_empty() { return }
+    let kb = std.bytes.Bytes.with_capacity(64u64)
+    for bi in 0..s.bitmap_indexes.len() {
+        let doc_slice = s.slab.view_of()[off..off + dlen]
+        let path: view str = s.bitmap_indexes[bi].field_path
+        if mongoblood.bson.find_path_raw(doc_slice, path) is .Some(rf) {
+            kb.clear()
+            mongoblood.bson.encode_raw_key(doc_slice, rf, mut kb)
+            s.bitmap_indexes[bi].insert_key(kb.view_of(), doc_id)
+        }
+    }
+    for ri in 0..s.range_indexes.len() {
+        let doc_slice = s.slab.view_of()[off..off + dlen]
+        let path: view str = s.range_indexes[ri].field_path
+        if mongoblood.bson.find_path_raw(doc_slice, path) is .Some(rf) {
+            kb.clear()
+            mongoblood.bson.encode_raw_key(doc_slice, rf, mut kb)
+            s.range_indexes[ri].insert_key(kb.view_of(), doc_id)
+        }
+    }
+}

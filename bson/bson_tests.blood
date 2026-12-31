@@ -1,0 +1,75 @@
+namespace mongoblood.bson
+
+test "bson encode decode roundtrip" {
+    let doc = Document.new()
+    doc.push("_id", .ObjectId(ObjectId.from_u64(0x65001122u32, 0x33445566778899AAu64)))
+    doc.push("name", .Str("MongoBlood"))
+    doc.push("age", .Int64(42))
+    doc.push("score", .Double(99.75))
+    doc.push("active", .Bool(true))
+    doc.push("none", .Null)
+    let sub = Document.new()
+    sub.push("city", .Str("Austin"))
+    sub.push("zip", .Int32(78701))
+    doc.push("address", .Doc(move sub))
+    let tags: Vec<Value> = [.Str("htap"), .Str("simd"), .Int64(3)]
+    doc.push("tags", .Array(move tags))
+
+    let raw = encode_doc(doc)
+    let decoded = decode_doc(raw)?
+    assert decoded == doc
+}
+
+test "zero-copy raw field scanner and dot-path lookup" {
+    let raw = json_to_bson("""
+        {
+            "_id": 1001,
+            "tenant": "acme",
+            "amount": 249.5,
+            "qty": 7,
+            "active": true,
+            "meta": {
+                "region": "us-east",
+                "tier": {
+                    "level": 3
+                }
+            }
+        }
+    """)?
+
+    assert get_i64_path(raw, "_id") == .Some(1001)
+    assert get_i64_path(raw, "qty") == .Some(7)
+    assert get_f64_path(raw, "amount") == .Some(249.5)
+    assert get_bool_path(raw, "active") == .Some(true)
+    assert get_i64_path(raw, "meta.tier.level") == .Some(3)
+    let .Some(reg) = get_str_bytes_path(raw, "meta.region") else { assert false; return }
+    assert std.bytes.eq(reg, "us-east")
+    assert find_path_raw(raw, "meta.missing") is .None
+
+    // Verify zero heap allocations on hot path!
+    let a0 = std.perf.heap_allocs()
+    let sum: i64 = 0
+    for _ in 0..1000u64 {
+        sum += get_i64_path(raw, "meta.tier.level") ?? 0
+    }
+    let a1 = std.perf.heap_allocs()
+    assert sum == 3000
+    assert a1 == a0
+}
+
+test "json to bson to json streaming conversion" {
+    let raw = json_to_bson(r#"{"a":1,"b":"hello","c":[true,null,2.5],"d":{"k":"v"}}"#)?
+    let back = bson_to_json(raw)?
+    let raw2 = json_to_bson(back)?
+    let d1 = decode_doc(raw)?
+    let d2 = decode_doc(raw2)?
+    assert d1 == d2
+}
+
+test "canonical bson value comparison unifies numeric types" {
+    assert value_eq(.Int32(42), .Int64(42))
+    assert value_eq(.Int64(42), .Double(42.0))
+    assert cmp_value(.Null, .Int64(-100)) == .Less
+    assert cmp_value(.Int64(10), .Double(10.5)) == .Less
+    assert cmp_value(.Double(99.0), .Str("a")) == .Less
+}

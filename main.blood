@@ -1,0 +1,494 @@
+/// MongoBlood CLI — Ultra-Fast HTAP MongoDB Query Engine in Blood.
+///
+/// Usage:
+///   mongoblood bench [N]    Run full HTAP + OLTP + SIMD + Parquet + Iceberg benchmark suite (default N=250000)
+///   mongoblood serve [PORT] Start MongoDB Wire Protocol (OP_MSG) TCP server on 127.0.0.1:PORT (default 27017)
+///   mongoblood proxy [PORT] [UPSTREAM_HOST] [UPSTREAM_PORT] [DB] [COL] [RESUME_PATH]
+///                           Start full HTAP stack: Smart OP_MSG Proxy + MVCC Compactor + $changeStream CDC!
+///   mongoblood zero [N]     Run Disaggregated Object-Storage-Native (MongoBlood-Zero) Cold vs Warm benchmark!
+namespace mongoblood
+
+pub fn usage_text() -> str {
+    "MongoBlood — Ultra-Fast HTAP MongoDB Query Engine in Blood\n\nUsage:\n  mongoblood bench [N]         Run 500k/N-doc OLTP + F3V SIMD + Parquet + Iceberg benchmark (default N=250000)\n  mongoblood zero  [N]         Run Disaggregated Object-Storage-Native (MongoBlood-Zero) Cold vs Warm benchmark\n  mongoblood serve [PORT]      Start hardened concurrent OP_MSG TCP server on 127.0.0.1:PORT (default 27017)\n  mongoblood proxy [PORT] [UP_HOST] [UP_PORT] [DB] [COL] [RESUME_PATH]\n                               Start full HTAP stack: Smart OP_MSG Proxy + MVCC Compactor + $$changeStream CDC\n  mongoblood help              Show this help message\n\nEnvironment:\n  MONGOBLOOD_AUTH_TOKEN        Require constant-time bearer token auth ({ authenticate: 1, token: \"...\" })\n"
+}
+
+priv fn fmt_ms(ns: u64) -> str {
+    let us = ns / 1000u64
+    let ms_whole = us / 1000u64
+    let ms_frac = us % 1000u64
+    let pad = if ms_frac < 10u64 { "00" } else if ms_frac < 100u64 { "0" } else { "" }
+    "${ms_whole}.${pad}${ms_frac} ms"
+}
+
+priv fn fmt_mrows(rows: u64, ns: u64) -> str {
+    if ns == 0u64 { return "inf M rows/s" }
+    // rows / (ns * 1e-9) / 1e6 = (rows * 1000) / ns
+    let x10 = (rows * 10_000u64) / ns
+    "${x10 / 10u64}.${x10 % 10u64} M rows/s"
+}
+
+priv fn run_benchmark_suite(n: u64) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("=== MongoBlood HTAP Query Engine Benchmark Suite (N = $n documents) ===\n")
+    out.push_str("Parallel worker width: ${std.tasks.Tasks.width()} cores\n\n")
+
+    // 1. Operational BSON Ingest
+    let t0 = std.perf.now_ns()
+    let col = mongoblood.mql.Collection.new("orders", "ts", 4096u64)
+    let bw = mongoblood.bson.BsonWriter.with_capacity(128u64)
+    let regions: [str; 8] = ["us-east", "us-west", "eu-west", "eu-central", "ap-south", "ap-east", "sa-east", "ca-central"]
+    let statuses: [str; 4] = ["paid", "paid", "pending", "refunded"]
+    for i in 0..n {
+        bw.clear()
+        let st = bw.begin_doc()
+        bw.push_i64("_id", i.to_i64())
+        bw.push_i64("ts", 1_700_000_000 + i.to_i64())
+        bw.push_str("region", regions[i & 7u64])
+        bw.push_str("status", statuses[i & 3u64])
+        bw.push_i64("qty", ((i % 10u64) + 1u64).to_i64())
+        bw.push_f64("price", ((i % 200u64).to_f64() * 0.25) + 10.0)
+        bw.push_bool("vip", (i & 15u64) == 0u64)
+        bw.end_doc(st)
+        let _ = try col.insert_raw(bw.buf.view_of())
+    }
+    let dt_ingest = std.perf.now_ns() - t0
+    let bson_bytes = col.opstore.slab.len()
+    out.push_str("[1] OLTP BSON Ingest ($n docs):      ${fmt_ms(dt_ingest)}  (${fmt_mrows(n, dt_ingest)})  slab=${bson_bytes / 1024u64} KiB\n")
+
+    // 2. Operational O(1) `_id` Point Lookups (100,000 lookups)
+    let lookups: u64 = 100_000u64
+    let a0 = std.perf.heap_allocs()
+    let t1 = std.perf.now_ns()
+    let hits: u64 = 0u64
+    for i in 0..lookups {
+        let target = ((i * 7919u64) % n).to_i64()
+        if col.opstore.find_by_id_i64(target) is .Some(did) {
+            if col.opstore.doc_bytes(did) is .Some(raw) {
+                if mongoblood.bson.get_i64_path(raw, "qty") is .Some(_) { hits += 1u64 }
+            }
+        }
+    }
+    let dt_point = std.perf.now_ns() - t1
+    let allocs_point = std.perf.heap_allocs() - a0
+    out.push_str("[2] OLTP _id Lookup + BSON Read (100k): ${fmt_ms(dt_point)}  (${dt_point / lookups} ns/op, allocs=$allocs_point, hits=$hits)\n")
+
+    // 3. Secondary Roaring Bitmap Indexes + Multi-Index Intersection
+    let t2 = std.perf.now_ns()
+    let _ = try col.create_index("idx_region", "region", .Bitmap)
+    let _ = try col.create_index("idx_status", "status", .Bitmap)
+    let dt_idx = std.perf.now_ns() - t2
+    let f_oltp = mongoblood.mql.parse_filter_json(r#"{"region":"us-east","status":"paid"}"#) catch { _ => .All }
+    let t2b = std.perf.now_ns()
+    let idx_cnt = col.count_matching_opstore(f_oltp)
+    let dt_idx_q = std.perf.now_ns() - t2b
+    out.push_str("[3] OLTP Roaring Index Build (2 idx):   ${fmt_ms(dt_idx)}  | 2-index AND count=$idx_cnt in ${fmt_ms(dt_idx_q)}\n")
+
+    // 4. HTAP Compaction into Firebolt-F3 + Vortex Columnar Segment (.f3v)
+    let t3 = std.perf.now_ns()
+    let compacted = col.compact(false)
+    let dt_compact = std.perf.now_ns() - t3
+    let f3_bytes = col.segments[0u64].encoded_bytes()
+    let ratio_x10 = if f3_bytes > 0u64 { (bson_bytes * 10u64) / f3_bytes } else { 0u64 }
+    out.push_str("[4] HTAP Compact -> F3V ($compacted rows): ${fmt_ms(dt_compact)}  (${fmt_mrows(compacted, dt_compact)})\n")
+    out.push_str("    Compression: BSON ${bson_bytes / 1024u64} KiB -> F3V ${f3_bytes / 1024u64} KiB (${ratio_x10 / 10u64}.${ratio_x10 % 10u64}x smaller!)\n")
+    out.push_str("    Encodings:   ${col.segments[0u64].describe_encodings()}\n")
+
+    // Inject 100 live uncompacted operational delta updates + inserts (real-time HTAP!)
+    for d in 0..100u64 {
+        bw.clear()
+        let st = bw.begin_doc()
+        bw.push_i64("_id", (n + d).to_i64())
+        bw.push_i64("ts", 1_700_000_000 + (n + d).to_i64())
+        bw.push_str("region", regions[d & 7u64])
+        bw.push_str("status", "paid")
+        bw.push_i64("qty", 5)
+        bw.push_f64("price", 99.5)
+        bw.push_bool("vip", true)
+        bw.end_doc(st)
+        let _ = try col.insert_raw(bw.buf.view_of())
+    }
+
+    // 5. Analytical Query A: Firebolt Sparse Primary Index Pruned Range + SIMD Compute-on-Encoded Global Agg (1% tail window)
+    let ts_cut = 1_700_000_000 + (n - (n / 100u64)).to_i64()
+    let pipe_a = mongoblood.mql.parse_pipeline_json(
+        "[{\"$$match\":{\"ts\":{\"$$gte\":$ts_cut},\"status\":\"paid\"}},{\"$$group\":{\"_id\":null,\"cnt\":{\"$$sum\":1},\"qty\":{\"$$sum\":\"$$qty\"},\"rev\":{\"$$sum\":\"$$price\"}}}]"
+    ) catch { _ => [] }
+    let t4 = std.perf.now_ns()
+    let empty_docs: Vec<mongoblood.bson.Document> = []
+    let empty_exp = mongoblood.mql.ExplainReport {
+        collection: "", strategy: .OpStoreFullScan, pushed_filter: "", segments_count: 0u64,
+        prune_stats: mongoblood.columnar.PruneStats {}, delta_rows_scanned: 0u64, encodings: "", result_rows: 0u64, elapsed_ns: 0u64,
+    }
+    let (_, exp_a) = col.aggregate_with_explain(pipe_a.view_of()) catch { _ => (empty_docs.clone(), empty_exp.clone()) }
+    let dt_qa = std.perf.now_ns() - t4
+    out.push_str("[5] OLAP Sparse-Pruned Global Agg (1%): ${fmt_ms(dt_qa)}  (pruned ${exp_a.prune_stats.pruned_by_sparse}/${exp_a.prune_stats.total_granules} granules, scanned=${exp_a.prune_stats.scanned_granules}, delta=${exp_a.delta_rows_scanned})\n")
+
+    // 6. Analytical Query B: Full-Table SIMD Compute-on-Encoded Global Agg (100% of rows!)
+    let pipe_b = mongoblood.mql.parse_pipeline_json(
+        r#"[{"$match":{"status":"paid","region":"us-east"}},{"$group":{"_id":null,"cnt":{"$sum":1},"qty":{"$sum":"$qty"},"rev":{"$sum":"$price"}}}]"#
+    ) catch { _ => [] }
+    let t5 = std.perf.now_ns()
+    let (_, _) = col.aggregate_with_explain(pipe_b.view_of()) catch { _ => (empty_docs.clone(), empty_exp.clone()) }
+    let dt_qb1 = std.perf.now_ns() - t5
+    let t5p = std.perf.now_ns()
+    let (_, _) = col.aggregate_parallel(pipe_b.view_of()) catch { _ => (empty_docs.clone(), empty_exp.clone()) }
+    let dt_qbp = std.perf.now_ns() - t5p
+    out.push_str("[6] OLAP Full-Scan Compute-on-Encoded:  1T=${fmt_ms(dt_qb1)} (${fmt_mrows(n, dt_qb1)})  | Parallel=${fmt_ms(dt_qbp)} (${fmt_mrows(n, dt_qbp)})\n")
+
+    // 7. Analytical Query C: Full-Table Dictionary Direct-Array GROUP BY (1T vs Parallel!)
+    let pipe_c = mongoblood.mql.parse_pipeline_json(
+        r#"[{"$match":{"status":"paid"}},{"$group":{"_id":"$region","cnt":{"$sum":1},"qty":{"$sum":"$qty"},"rev":{"$sum":"$price"}}},{"$sort":{"rev":-1}}]"#
+    ) catch { _ => [] }
+    let t6 = std.perf.now_ns()
+    let (res_c, _) = col.aggregate_with_explain(pipe_c.view_of()) catch { _ => (empty_docs.clone(), empty_exp.clone()) }
+    let dt_qc1 = std.perf.now_ns() - t6
+    let t6p = std.perf.now_ns()
+    let (_, _) = col.aggregate_parallel(pipe_c.view_of()) catch { _ => (empty_docs.clone(), empty_exp.clone()) }
+    let dt_qcp = std.perf.now_ns() - t6p
+    out.push_str("[7] OLAP Dict Direct-Array GROUP BY:    1T=${fmt_ms(dt_qc1)} (${fmt_mrows(n, dt_qc1)})  | Parallel=${fmt_ms(dt_qcp)} (${fmt_mrows(n, dt_qcp)})  groups=${res_c.len()}\n")
+
+    // 8. Apache Parquet Export + Pushdown `filter_sum_slice` + Apache Iceberg v2 Snapshot & Pruning!
+    let t7 = std.perf.now_ns()
+    let pq_res = try mongoblood.lakehouse.export_f3_to_parquet(col.segments[0u64], .Snappy, false)
+    let dt_pq_w = std.perf.now_ns() - t7
+    if pq_res is .Ok(pq_bytes) {
+        let preds: Vec<mongoblood.lakehouse.NamedParquetPred> = [
+            mongoblood.lakehouse.NamedParquetPred { col_name: "ts", op: .Ge, value: .Int { v: ts_cut } },
+        ]
+        let scols: Vec<str> = ["qty"]
+        let t7q = std.perf.now_ns()
+        let qres = try mongoblood.lakehouse.query_parquet_filter_sum(pq_bytes, preds.view_of(), scols.view_of())
+        let dt_pq_q = std.perf.now_ns() - t7q
+        if qres is .Ok(qr) {
+            out.push_str("[8] Parquet Export (${pq_bytes.len() / 1024u64} KiB):     write=${fmt_ms(dt_pq_w)}  | pushdown query=${fmt_ms(dt_pq_q)} (pruned ${qr.pruned_row_groups}/${qr.total_row_groups} RGs, rows=${qr.matched_rows})\n")
+        }
+    }
+
+    // 8b. Apache Iceberg v2 Snapshot Commit + Bounds Pruning (in-memory MemFs)
+    provide { std.sys.MemFs } {
+        let t_ice = std.perf.now_ns()
+        if (try mongoblood.lakehouse.IcebergTable.create("/lake/orders", "uuid-orders", col.segments[0u64].schema.view_of(), "ts", .None)) is .Ok(tbl) {
+            if (try tbl.commit_segment(col.segments[0u64], "F3V", "", "", 1700000000000u64)) is .Ok(sid) {
+                let ipreds: Vec<mongoblood.lakehouse.IcebergPred> = [
+                    mongoblood.lakehouse.IcebergPred { col_name: "ts", op: .Ge, value: .I64(ts_cut) },
+                ]
+                if (try tbl.plan_files(ipreds.view_of(), .Some(sid))) is .Ok(iplan) {
+                    let dt_ice = std.perf.now_ns() - t_ice
+                    out.push_str("[8b] Iceberg v2 Commit+Plan (F3V):     ${fmt_ms(dt_ice)}  (snapshot=$sid, matched_files=${iplan.matched_files.len()}, rows=${iplan.matched_rows})\n")
+                }
+            }
+        }
+    }
+
+    // 9. Compare vs Raw Operational BSON Scan (proving HTAP columnar speedup!)
+    let f_b = mongoblood.mql.parse_filter_json(r#"{"status":"paid","region":"us-east"}"#) catch { _ => .All }
+    let t8 = std.perf.now_ns()
+    let raw_cnt: u64 = 0u64
+    let raw_qty: i64 = 0
+    for i in 0..col.opstore.slots.len() {
+        let slot = col.opstore.slots[i]
+        if !slot.alive { continue }
+        let raw = col.opstore.slab.view_of()[slot.offset..slot.offset + slot.len.to_u64()]
+        if mongoblood.mql.eval_filter_raw_bson(f_b, raw) {
+            raw_cnt += 1u64
+            raw_qty += mongoblood.bson.get_i64_path(raw, "qty") ?? 0
+        }
+    }
+    let dt_raw = std.perf.now_ns() - t8
+    let speedup_1t = if dt_qb1 > 0u64 { (dt_raw * 10u64) / dt_qb1 } else { 0u64 }
+    let speedup_par = if dt_qbp > 0u64 { (dt_raw * 10u64) / dt_qbp } else { 0u64 }
+    out.push_str("[9] Baseline Zero-Copy BSON Full Scan:  ${fmt_ms(dt_raw)} (${fmt_mrows(n, dt_raw)}, cnt=$raw_cnt, qty=$raw_qty)\n")
+    out.push_str("    => F3V SIMD Compute-on-Encoded Speedup: ${speedup_1t / 10u64}.${speedup_1t % 10u64}x (1T),  ${speedup_par / 10u64}.${speedup_par % 10u64}x (Parallel!)\n")
+
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+priv fn run_zero_benchmark(n: u64) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("=== MongoBlood-Zero Disaggregated Object-Storage HTAP Benchmark (N = $n docs) ===\n")
+    out.push_str("Storage: 100% ObjectStore (1x zero-copy .f3b hybrid format + L0 BSON-WAL + Iceberg v3 Roaring DVs)\n\n")
+
+    let tmp = std.test.TempDir.with_prefix("mb_zero_bench") catch {
+        e => { std.sys.Stdio.write_out("tempdir failed: $e\n")?; return }
+    }
+    defer std.test.TempDir.close_quiet(move tmp)
+    let root = tmp.path()
+
+    let cache = mongoblood.lakehouse.BlockCache.new_shared(268_435_456u64)
+    defer std.sync.Shared.release_mutex(move cache)
+
+    provide { mongoblood.lakehouse.ObjectStore.LocalFs, mongoblood.lakehouse.ObjectStore.Cached(cache) } {
+        let w = mongoblood.zero.ZeroWriter.create(root, "orders", "ts", 4096u64) catch {
+            e => { std.sys.Stdio.write_out("create failed: $e\n")?; return }
+        }
+        let regions: [str; 8] = ["us-east", "us-west", "eu-west", "eu-central", "ap-south", "ap-east", "sa-east", "ca-central"]
+        let statuses: [str; 4] = ["paid", "paid", "pending", "refunded"]
+        let bw = mongoblood.bson.BsonWriter.with_capacity(128u64)
+
+        // 1. Group-Commit L0 BSON-WAL Ingestion (amortized 10,000 docs per CAS PUT!)
+        let t0 = std.perf.now_ns()
+        let batch_sz: u64 = 10_000u64
+        let wal_total_bytes: u64 = 0u64
+        for i in 0..n {
+            bw.clear()
+            let st = bw.begin_doc()
+            bw.push_i64("_id", i.to_i64())
+            bw.push_i64("ts", 1_700_000_000 + i.to_i64())
+            bw.push_str("region", regions[i & 7u64])
+            bw.push_str("status", statuses[i & 3u64])
+            bw.push_i64("qty", ((i % 10u64) + 1u64).to_i64())
+            bw.push_f64("price", ((i % 200u64).to_f64() * 0.25) + 10.0)
+            bw.push_bool("vip", (i & 15u64) == 0u64)
+            bw.end_doc(st)
+            let _ = try w.stage_upsert_raw(bw.buf.view_of())
+            if ((i + 1u64) % batch_sz) == 0u64 || (i + 1u64) == n {
+                if (try w.commit_batch()) is .Ok((_, _, wb)) { wal_total_bytes += wb }
+            }
+        }
+        let dt_wal = std.perf.now_ns() - t0
+        out.push_str("[1] Group-Commit L0 WAL ($n docs):    ${fmt_ms(dt_wal)}  (${w.wal_puts} CAS PUTs, ${wal_total_bytes / 1024u64} KiB, ${fmt_mrows(n, dt_wal)})\n")
+
+        // 2. Stateless Object-Store Compaction -> Single Hybrid `.f3b` Object!
+        let t1 = std.perf.now_ns()
+        let crep = mongoblood.zero.compact_zero_table(root) catch {
+            e => { std.sys.Stdio.write_out("compact failed: $e\n")?; return }
+        }
+        let dt_cmp = std.perf.now_ns() - t1
+        let ratio_x10 = if crep.f3b_bytes > 0u64 { (wal_total_bytes * 10u64) / crep.f3b_bytes } else { 0u64 }
+        out.push_str("[2] Stateless Compact -> .f3b:          ${fmt_ms(dt_cmp)}  (v${crep.new_version}, ${crep.rows_written} rows, ${crep.f3b_bytes / 1024u64} KiB = ${ratio_x10 / 10u64}.${ratio_x10 % 10u64}x smaller than WAL!)\n")
+
+        // 3. Real-Time L0 Update/Delete + Roaring Deletion Vector Compaction (ZERO rewrite of seg-1!)
+        for d in 0..10u64 {
+            w.stage_delete_id(.Int64((d * 7u64).to_i64()))
+        }
+        for d in 0..50u64 {
+            bw.clear()
+            let st = bw.begin_doc()
+            bw.push_i64("_id", (n + d).to_i64())
+            bw.push_i64("ts", 1_700_000_000 + (n + d).to_i64())
+            bw.push_str("region", regions[d & 7u64])
+            bw.push_str("status", "paid")
+            bw.push_i64("qty", 5)
+            bw.push_f64("price", 42.5)
+            bw.push_bool("vip", true)
+            bw.end_doc(st)
+            let _ = try w.stage_upsert_raw(bw.buf.view_of())
+        }
+        let _ = try w.commit_batch()
+        let t_dv = std.perf.now_ns()
+        let crep2 = mongoblood.zero.compact_zero_table(root) catch {
+            e => { std.sys.Stdio.write_out("compact2 failed: $e\n")?; return }
+        }
+        let dt_dv = std.perf.now_ns() - t_dv
+        out.push_str("[3] Incremental Compact + Roaring DV:   ${fmt_ms(dt_dv)}  (v${crep2.new_version}, +${crep2.rows_written} rows, ${crep2.rows_tombstoned} tombstoned in ${crep2.dvs_updated} DV without rewriting seg-1!)\n")
+
+        // Open completely STATELESS ZeroReader on the exact same ObjectStore!
+        let reader = mongoblood.zero.ZeroReader.open(root, true) catch {
+            e => { std.sys.Stdio.write_out("open reader failed: $e\n")?; return }
+        }
+
+        // 4. OLTP `_id` Point Lookups: Cold Range-GET vs Warm Block-Cache!
+        let n_pt: u64 = 1000u64
+        reader.clear_parsed_cache()
+        mongoblood.lakehouse.BlockCache.clear_of(cache)
+        mongoblood.lakehouse.BlockCache.reset_stats_of(cache)
+        let t_pt_cold = std.perf.now_ns()
+        let pt_hits_c: u64 = 0u64
+        for i in 0..n_pt {
+            let tid = ((i * 997u64 + 1u64) % n).to_i64()
+            if (try reader.find_by_id(.Int64(tid))) is .Ok(.Some(_)) { pt_hits_c += 1u64 }
+        }
+        let dt_pt_cold = std.perf.now_ns() - t_pt_cold
+        let cs_pt_cold = mongoblood.lakehouse.BlockCache.stats_of(cache)
+
+        mongoblood.lakehouse.BlockCache.reset_stats_of(cache)
+        let t_pt_warm = std.perf.now_ns()
+        let pt_hits_w: u64 = 0u64
+        for i in 0..n_pt {
+            let tid = ((i * 997u64 + 1u64) % n).to_i64()
+            if (try reader.find_by_id(.Int64(tid))) is .Ok(.Some(_)) { pt_hits_w += 1u64 }
+        }
+        let dt_pt_warm = std.perf.now_ns() - t_pt_warm
+        let cs_pt_warm = mongoblood.lakehouse.BlockCache.stats_of(cache)
+        out.push_str("[4] OLTP _id Lookup ($n_pt ops, 4KiB Zstd):\n")
+        out.push_str("    COLD: ${fmt_ms(dt_pt_cold)} (${dt_pt_cold / (n_pt * 1000u64)} us/op, store_gets=${cs_pt_cold.range_misses}, store_KiB=${cs_pt_cold.bytes_from_store / 1024u64}, hits=$pt_hits_c)\n")
+        out.push_str("    WARM: ${fmt_ms(dt_pt_warm)} (${dt_pt_warm / (n_pt * 1000u64)} us/op, store_gets=${cs_pt_warm.range_misses}, cache_hits=${cs_pt_warm.range_hits}, hits=$pt_hits_w)\n")
+
+        // 5. OLAP Sparse-Pruned 1% Tail Window (Cold Projected Range-GET vs Warm Cache!)
+        let ts_cut = 1_700_000_000 + (n - (n / 100u64)).to_i64()
+        let pipe_tail = mongoblood.mql.parse_pipeline_json(
+            "[{\"$$match\":{\"ts\":{\"$$gte\":$ts_cut},\"status\":\"paid\"}},{\"$$group\":{\"_id\":null,\"cnt\":{\"$$sum\":1},\"rev\":{\"$$sum\":\"$$price\"}}}]"
+        ) catch { _ => [] }
+        let empty_zdocs: Vec<mongoblood.bson.Document> = []
+        reader.clear_parsed_cache()
+        mongoblood.lakehouse.BlockCache.clear_of(cache)
+        mongoblood.lakehouse.BlockCache.reset_stats_of(cache)
+        let (_, q_tail_cold) = reader.aggregate(pipe_tail.view_of()) catch { _ => (empty_zdocs.clone(), mongoblood.zero.ZeroQueryReport {}) }
+        let cs_tc = mongoblood.lakehouse.BlockCache.stats_of(cache)
+
+        mongoblood.lakehouse.BlockCache.reset_stats_of(cache)
+        let (_, q_tail_warm) = reader.aggregate(pipe_tail.view_of()) catch { _ => (empty_zdocs.clone(), mongoblood.zero.ZeroQueryReport {}) }
+        let cs_tw = mongoblood.lakehouse.BlockCache.stats_of(cache)
+        let pct_x10 = if q_tail_cold.total_storage_bytes > 0u64 {
+            (q_tail_cold.bytes_fetched * 1000u64) / q_tail_cold.total_storage_bytes
+        } else { 0u64 }
+        out.push_str("[5] OLAP Sparse-Pruned 1% Tail (projected ${q_tail_cold.cols_projected}/${q_tail_cold.cols_total} cols, pruned ${q_tail_cold.granules_pruned_sparse}/${q_tail_cold.granules_total} granules):\n")
+        out.push_str("    COLD: ${fmt_ms(q_tail_cold.elapsed_ns)} (fetched ${q_tail_cold.bytes_fetched / 1024u64} KiB / ${q_tail_cold.total_storage_bytes / 1024u64} KiB = ${pct_x10 / 10u64}.${pct_x10 % 10u64}% of object!, col_range_gets=${q_tail_cold.range_gets_issued}, total_store_gets=${cs_tc.range_misses})\n")
+        out.push_str("    WARM: ${fmt_ms(q_tail_warm.elapsed_ns)} (store_gets=${cs_tw.range_misses}, col_range_gets=${q_tail_warm.range_gets_issued})\n")
+
+        // 6. OLAP Full-Table Projected Dict Direct-Array GROUP BY (Cold Coalesced vs Warm 1T vs Warm Parallel!)
+        let pipe_grp = mongoblood.mql.parse_pipeline_json(
+            r#"[{"$match":{"status":"paid"}},{"$group":{"_id":"$region","cnt":{"$sum":1},"rev":{"$sum":"$price"}}},{"$sort":{"rev":-1}}]"#
+        ) catch { _ => [] }
+        reader.clear_parsed_cache()
+        mongoblood.lakehouse.BlockCache.clear_of(cache)
+        mongoblood.lakehouse.BlockCache.reset_stats_of(cache)
+        let (_, q_grp_cold) = reader.aggregate_parallel(pipe_grp.view_of()) catch { _ => (empty_zdocs.clone(), mongoblood.zero.ZeroQueryReport {}) }
+        let cs_gc = mongoblood.lakehouse.BlockCache.stats_of(cache)
+
+        mongoblood.lakehouse.BlockCache.reset_stats_of(cache)
+        let (_, q_grp_warm1) = reader.aggregate(pipe_grp.view_of()) catch { _ => (empty_zdocs.clone(), mongoblood.zero.ZeroQueryReport {}) }
+        let (_, q_grp_warmp) = reader.aggregate_parallel(pipe_grp.view_of()) catch { _ => (empty_zdocs.clone(), mongoblood.zero.ZeroQueryReport {}) }
+        let cs_gw = mongoblood.lakehouse.BlockCache.stats_of(cache)
+        let gpct_x10 = if q_grp_cold.total_storage_bytes > 0u64 {
+            (q_grp_cold.bytes_fetched * 1000u64) / q_grp_cold.total_storage_bytes
+        } else { 0u64 }
+        out.push_str("[6] OLAP Projected Dict GROUP BY (${q_grp_cold.cols_projected}/${q_grp_cold.cols_total} cols, 0 BSON row blocks touched!):\n")
+        out.push_str("    COLD (coalesced): ${fmt_ms(q_grp_cold.elapsed_ns)} (${fmt_mrows(n, q_grp_cold.elapsed_ns)}, fetched ${q_grp_cold.bytes_fetched / 1024u64} KiB = ${gpct_x10 / 10u64}.${gpct_x10 % 10u64}%, col_range_gets=${q_grp_cold.range_gets_issued}, total_store_gets=${cs_gc.range_misses})\n")
+        out.push_str("    WARM (1T):        ${fmt_ms(q_grp_warm1.elapsed_ns)} (${fmt_mrows(n, q_grp_warm1.elapsed_ns)}, store_gets=${cs_gw.range_misses})\n")
+        out.push_str("    WARM (Parallel):  ${fmt_ms(q_grp_warmp.elapsed_ns)} (${fmt_mrows(n, q_grp_warmp.elapsed_ns)}, store_gets=${cs_gw.range_misses}, groups=${q_grp_warmp.result_rows})\n")
+    }
+
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let cmd = if args.len() > 0u64 { args[0u64] } else { "bench" }
+        if cmd == "serve" {
+            let port: u16 = if args.len() > 1u64 {
+                (std.num.parse_u64(args[1u64]) catch { _ => 27017u64 }).to_u16()
+            } else { 27017u64.to_u16() }
+            let db = mongoblood.mql.Database.new_secure("mongoblood")
+            let auth_token: Option<std.Redacted<str>> = match std.sys.Env.var("MONGOBLOOD_AUTH_TOKEN") {
+                .Some(tok) if !tok.is_empty() => .Some(std.Redacted.new(move tok))
+                _ => .None
+            }
+            let cfg = mongoblood.wire.ServerConfig { auth_token: move auth_token }
+            mongoblood.wire.serve_tcp_secure(move db, port, cfg, 0u64) catch {
+                e => {
+                    std.sys.Stdio.write_out("server error: $e\n")?
+                }
+            }
+        } else if cmd == "proxy" {
+            let listen_port: u16 = if args.len() > 1u64 {
+                (std.num.parse_u64(args[1u64]) catch { _ => 27018u64 }).to_u16()
+            } else { 27018u64.to_u16() }
+            let up_host: str = if args.len() > 2u64 { args[2u64].clone() } else { "127.0.0.1" }
+            let up_port: u16 = if args.len() > 3u64 {
+                (std.num.parse_u64(args[3u64]) catch { _ => 27017u64 }).to_u16()
+            } else { 27017u64.to_u16() }
+            let db_name: str = if args.len() > 4u64 { args[4u64].clone() } else { "mongoblood" }
+            let col_name: str = if args.len() > 5u64 { args[5u64].clone() } else { "orders" }
+            let resume_path: str = if args.len() > 6u64 { args[6u64].clone() } else { ".mongoblood_resume.json" }
+
+            let auth_token: Option<std.Redacted<str>> = match std.sys.Env.var("MONGOBLOOD_AUTH_TOKEN") {
+                .Some(tok) if !tok.is_empty() => .Some(std.Redacted.new(move tok))
+                _ => .None
+            }
+            let mvcc_db = mongoblood.mql.MvccDatabase.new_secure(db_name, 8u64)
+            defer mongoblood.mql.MvccDatabase.release(move mvcc_db)
+            let tracked = mvcc_db.ensure_collection(col_name, "_id")
+            defer mongoblood.mql.MvccCollection.release(move tracked)
+
+            let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+            defer std.sync.Shared.release_atomic(move stop_flag)
+            let wake_flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+            defer std.sync.Shared.release_with(move wake_flag) { move wf => std.sync.WaitFlag.close(move wf) }
+            let metrics = mongoblood.wire.ProxyMetrics.new()
+            defer mongoblood.wire.ProxyMetrics.release(move metrics)
+
+            let pcfg = mongoblood.wire.ProxyConfig {
+                upstream_host: up_host.clone(),
+                upstream_port: up_port,
+                server: mongoblood.wire.ServerConfig { auth_token: move auth_token },
+            }
+            let cs_cfg = mongoblood.cdc.ChangeStreamConfig {
+                upstream_host: up_host,
+                upstream_port: up_port,
+                database: db_name,
+                collection: col_name,
+                resume_token_path: resume_path,
+            }
+            let comp_cfg = mongoblood.mql.CompactionConfig {}
+
+            let comp_ch: std.sync.Channel<mongoblood.mql.MvccCollection> = std.sync.Channel.new(2u64)
+            defer std.sync.Channel.close_drain(move comp_ch) { move c => mongoblood.mql.MvccCollection.release(move c) }
+            for _ in 0..2u64 {
+                let h = tracked.share()
+                match comp_ch.try_send(move h) {
+                    .Ok(_) => {}
+                    .Err(.Full { item }) | .Err(.Closed { item }) => mongoblood.mql.MvccCollection.release(move item)
+                }
+            }
+
+            scope {
+                // Worker 1: Dedicated zero-stall background MVCC compaction worker
+                let comp_task = fork {
+                    if (try comp_ch.recv()) is .Ok(cc) {
+                        defer mongoblood.mql.MvccCollection.release(move cc)
+                        let sf = stop_flag.share()
+                        defer std.sync.Shared.release_atomic(move sf)
+                        let wf = wake_flag.share()
+                        defer std.sync.Shared.release_with(move wf) { move f => std.sync.WaitFlag.close(move f) }
+                        mongoblood.mql.run_compaction_worker(cc, comp_cfg, sf, wf)
+                    }
+                }
+                defer std.tasks.Task.cancel(move comp_task)
+
+                // Worker 2: Live `$changeStream` CDC tailing client with durable resume tokens
+                let cdc_task = fork {
+                    if (try comp_ch.recv()) is .Ok(cc) {
+                        defer mongoblood.mql.MvccCollection.release(move cc)
+                        let sf = stop_flag.share()
+                        defer std.sync.Shared.release_atomic(move sf)
+                        let wf = wake_flag.share()
+                        defer std.sync.Shared.release_with(move wf) { move f => std.sync.WaitFlag.close(move f) }
+                        let _ = try mongoblood.cdc.tail_change_stream(cc, cs_cfg, sf, .Some(wf))
+                    }
+                }
+                defer std.tasks.Task.cancel(move cdc_task)
+
+                // Main loop: Smart OP_MSG HTAP Proxy Router
+                mongoblood.wire.serve_proxy_tcp(mvcc_db, listen_port, pcfg, metrics, 0u64) catch {
+                    e => {
+                        let _ = try std.sys.Stdio.write_out("proxy error: $e\n")
+                    }
+                }
+                stop_flag.with { a => a.store(true, std.sync.Ordering.Release) }
+                wake_flag.with { wf => wf.notify_all() }
+            }
+        } else if cmd == "zero" {
+            let n: u64 = if args.len() > 1u64 {
+                std.num.parse_u64(args[1u64]) catch { _ => 250_000u64 }
+            } else { 250_000u64 }
+            run_zero_benchmark(n)?
+        } else if cmd == "help" || cmd == "--help" || cmd == "-h" {
+            std.sys.Stdio.write_out(usage_text())?
+        } else {
+            let n: u64 = if args.len() > 1u64 {
+                std.num.parse_u64(args[1u64]) catch { _ => 250_000u64 }
+            } else { 250_000u64 }
+            run_benchmark_suite(n)?
+        }
+    }
+}
+
+test "CLI usage text documents all commands" {
+    let u = usage_text()
+    assert u.contains("bench")
+    assert u.contains("zero")
+    assert u.contains("serve")
+    assert u.contains("proxy")
+}

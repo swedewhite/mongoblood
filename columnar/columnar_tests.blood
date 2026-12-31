@@ -1,0 +1,161 @@
+namespace mongoblood.columnar
+
+test "SIMD kernels: signed i64, f64, u8x32 dict codes, and 3-tier masked sum/minmax" {
+    let n: u64 = 300u64
+    let ivals: Vec<i64> = Vec.with_capacity<i64>(n)
+    let fvals: Vec<f64> = Vec.with_capacity<f64>(n)
+    let codes: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        ivals.push(i.to_i64() - 150) // spans negative & positive!
+        fvals.push((i.to_i64() - 100).to_f64() * 0.5)
+        codes.push((i % 5u64).to_u8())
+    }
+
+    // Signed i64 filter: val >= -10 && val < 20 -> 30 values (-10..19)
+    let sel = sel_all(n)
+    simd_filter_i64(ivals.view_of(), .Ge, -10, mut sel.view_of_mut())
+    simd_filter_i64(ivals.view_of(), .Lt, 20, mut sel.view_of_mut())
+    assert simd_count_sel(sel.view_of()) == 30u64
+    let (isum, icnt) = simd_sum_i64_masked(ivals.view_of(), sel.view_of())
+    assert icnt == 30u64
+    // sum(-10..=19) = (-10 + 19) * 30 / 2 = 135
+    assert isum == 135
+    let (ihas, imin, imax) = simd_minmax_i64_masked(ivals.view_of(), sel.view_of())
+    assert ihas && imin == -10 && imax == 19
+
+    // f64 SIMD filter & sum
+    let fsel = sel_all(n)
+    simd_filter_f64(fvals.view_of(), .Ge, 0.0, mut fsel.view_of_mut())
+    simd_filter_f64(fvals.view_of(), .Le, 10.0, mut fsel.view_of_mut())
+    // 0.0, 0.5, ..., 10.0 => 21 values, sum = 105.0
+    let (fsum, fcnt) = simd_sum_f64_masked(fvals.view_of(), fsel.view_of())
+    assert fcnt == 21u64
+    assert (fsum - 105.0).abs() < 0.0001
+
+    // 32-lane u8x32 dictionary filter
+    let csel = sel_all(n)
+    simd_filter_u8_eq(codes.view_of(), 2u8, false, mut csel.view_of_mut())
+    assert simd_count_sel(csel.view_of()) == 60u64
+}
+
+test "BitPacked FOR compute-on-encoded filter, sum, and O(1) out-of-range pruning" {
+    let vals: Vec<i64> = []
+    for i in 0..500u64 {
+        vals.push(1_000_000 + (i % 100u64).to_i64())
+    }
+    let bp = BitPackedI64.encode(vals.view_of())
+    assert bp.bit_width == 7u8 // 0..99 fits in 7 bits! (7x compression!)
+    assert bp.get(0u64) == 1_000_000
+    assert bp.get(99u64) == 1_000_099
+
+    // Compute-on-encoded filter: >= 1_000_090 -> 10 values * 5 repeats = 50 rows
+    let sel = sel_all(500u64)
+    bp.filter(.Ge, 1_000_090, mut sel.view_of_mut())
+    let (sum, cnt) = bp.sum_masked(sel.view_of())
+    assert cnt == 50u64
+    // sum(90..=99) = 945; * 5 = 4725; + 50 * 1_000_000 = 50_004_725
+    assert sum == 50_004_725
+
+    // Out-of-domain O(1) pruning
+    let sel2 = sel_all(500u64)
+    bp.filter(.Gt, 2_000_000, mut sel2.view_of_mut())
+    assert simd_count_sel(sel2.view_of()) == 0u64
+}
+
+test "ALP lossless floating-point encoding + compute-on-encoded filter and sum" {
+    let prices: Vec<f64> = []
+    let expected_sum: f64 = 0.0
+    let expected_cnt: u64 = 0u64
+    for i in 0..512u64 {
+        let p = if i == 77u64 {
+            3.141592653589793 // sparse exception!
+        } else {
+            ((i % 200u64).to_f64() * 0.25) + 10.0
+        }
+        prices.push(p)
+        if p >= 40.0 {
+            expected_sum = expected_sum + p
+            expected_cnt += 1u64
+        }
+    }
+    let .Some(alp) = AlpF64.encode(prices.view_of()) else { assert false; return }
+    // Verify lossless bit-exact roundtrip on every row including the pi exception!
+    for i in 0..512u64 {
+        assert alp.get(i).to_bits() == prices[i].to_bits()
+    }
+    assert alp.exc_pos.len() == 1u64
+    assert alp.byte_size() < 512u64 * 4u64 // >2x compression over plain f64!
+
+    let sel = sel_all(512u64)
+    alp.filter(.Ge, 40.0, mut sel.view_of_mut())
+    let (sum, cnt) = alp.sum_masked(sel.view_of())
+    assert cnt == expected_cnt
+    assert (sum - expected_sum).abs() < 0.0001
+}
+
+test "DictStr and FSST string encodings + compute-on-encoded equality filtering" {
+    // Low-cardinality -> DictStr(u8)
+    let regions: Vec<str> = []
+    for i in 0..400u64 {
+        let r = if i % 4u64 == 0u64 { "us-east" } else if i % 4u64 == 1u64 { "us-west" } else if i % 4u64 == 2u64 { "eu-central" } else { "ap-south" }
+        regions.push(r)
+    }
+    let enc_r = EncodedStr.auto_encode(regions.view_of())
+    assert enc_r is .Dict(_)
+    let rsel = sel_all(400u64)
+    enc_r.filter_eq("eu-central", false, mut rsel.view_of_mut())
+    assert simd_count_sel(rsel.view_of()) == 100u64
+
+    // High-cardinality repetitive URLs -> FSST!
+    let urls: Vec<str> = []
+    for i in 0..400u64 {
+        urls.push("https://api.mongoblood.io/v2/collections/analytics/events/item_$i")
+    }
+    let enc_u = EncodedStr.auto_encode(urls.view_of())
+    assert enc_u is .Fsst(_)
+    assert enc_u.get_str(123u64) == "https://api.mongoblood.io/v2/collections/analytics/events/item_123"
+
+    // Compressed-domain equality filter (ZERO row decompression!)
+    let usel = sel_all(400u64)
+    enc_u.filter_eq("https://api.mongoblood.io/v2/collections/analytics/events/item_250", false, mut usel.view_of_mut())
+    assert simd_count_sel(usel.view_of()) == 1u64
+}
+
+test "F3Segment sorted runs, Firebolt sparse primary index pruning, Bloom pruning, and .f3v roundtrip" {
+    let store = mongoblood.opstore.OpStore.new("telemetry")
+    for i in 0..1000i64 {
+        // Insert out-of-order timestamps & regions!
+        let ts = 1700000000 + ((i * 37) % 1000)
+        let reg = if i % 5 == 0 { "us-east" } else if i % 5 == 1 { "us-west" } else if i % 5 == 2 { "eu-west" } else if i % 5 == 3 { "ap-south" } else { "sa-east" }
+        let price = ((i % 50).to_f64() + 1.0) * 1.25
+        let _ = store.insert_json("{\"_id\":$i,\"ts\":$ts,\"region\":\"$reg\",\"price\":$price,\"ok\":true}")?
+    }
+
+    // Compact into 10 sorted granules of 100 rows each, sorted by `ts`!
+    let seg = build_segment_from_opstore(store, 0u32, 1000u32, 1u64, "ts", .None, 100u64, true)
+    assert seg.total_rows == 1000u64
+    assert seg.granules.len() == 10u64
+    assert seg.sparse_index.len() == 10u64
+
+    // Sparse primary index binary search: ts == 1700000550 should hit ONLY 1 granule out of 10!
+    let kb = std.bytes.Bytes.new()
+    mongoblood.bson.encode_canonical_key(.Int64(1700000550), mut kb)
+    let (g0, g1) = seg.sparse_prune(.Eq, kb.view_of())
+    assert g1 - g0 == 1u64
+
+    // Binary .f3v serialization + deserialization roundtrip!
+    let encoded = seg.encode_f3v()
+    let decoded = F3Segment.decode_f3v(encoded)?
+    assert decoded.total_rows == 1000u64
+    assert decoded.granules.len() == 10u64
+    assert decoded.sort_key == "ts"
+
+    // Verify Bloom filter rejects absent region across all granules!
+    let .Some(reg_ci) = decoded.find_col("region") else { assert false; return }
+    let bloom_pruned: u64 = 0u64
+    for gi in 0..decoded.granules.len() {
+        let (ok, by_bloom) = decoded.granules[gi].columns[reg_ci].zone_map.can_match_str(.Eq, "ca-central")
+        if !ok && by_bloom { bloom_pruned += 1u64 }
+    }
+    assert bloom_pruned >= 8u64 // ~99% of granules pruned by Bloom filter!
+}

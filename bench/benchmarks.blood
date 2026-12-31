@@ -1,0 +1,157 @@
+/// `blood bench` Microbenchmark Suite for MongoBlood.
+///
+/// Run with: `blood bench` (or `blood bench -k <substr>`)
+namespace mongoblood.bench
+
+/// Benchmark 1: Zero-copy BSON dot-path scanning vs Full BSON DOM decode (1,000 docs).
+pub fn bench_bson_zero_copy_scan(mut b: std.perf.Bencher) -> u64 {
+    let raw = mongoblood.bson.json_to_bson(
+        r#"{"_id":42,"tenant":"acme-corp","region":"us-east","amount":199.95,"qty":7,"meta":{"tier":{"level":3},"active":true}}"#
+    ) catch { _ => [] }
+    let acc: u64 = 0u64
+    while b.step() {
+        let v = mongoblood.bson.get_i64_path(raw, "meta.tier.level") ?? 0
+        acc = acc.wrapping_add(v.to_u64())
+    }
+    acc
+}
+
+pub fn bench_bson_full_decode(mut b: std.perf.Bencher) -> u64 {
+    let raw = mongoblood.bson.json_to_bson(
+        r#"{"_id":42,"tenant":"acme-corp","region":"us-east","amount":199.95,"qty":7,"meta":{"tier":{"level":3},"active":true}}"#
+    ) catch { _ => [] }
+    let acc: u64 = 0u64
+    while b.step() {
+        let v: i64 = match try mongoblood.bson.decode_doc(raw) {
+            .Ok(doc) => match doc.get_path_cloned("meta.tier.level") {
+                .Some(val) => val.as_i64() ?? 0
+                .None => 0
+            }
+            .Err(_) => 0
+        }
+        acc = acc.wrapping_add(v.to_u64())
+    }
+    acc
+}
+
+/// Benchmark 2: BitPacked FOR Compute-on-Encoded Filter + Sum (65,536 rows, 8-bit deltas).
+pub fn bench_bitpacked_filter_sum_64k(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 65_536u64
+    let vals = Vec.with_capacity<i64>(n)
+    for i in 0..n { vals.push(1_700_000_000 + (i & 255u64).to_i64()) }
+    let bp = mongoblood.columnar.BitPackedI64.encode(vals.view_of())
+    let sel = mongoblood.columnar.sel_all(n)
+    let acc: u64 = 0u64
+    while b.step() {
+        mongoblood.columnar.sel_reset_all(mut sel, n)
+        bp.filter(.Ge, 1_700_000_200, mut sel.view_of_mut())
+        let (s, _) = bp.sum_masked(sel.view_of())
+        acc = acc.wrapping_add(s.to_u64())
+    }
+    acc
+}
+
+/// Benchmark 3: Dictionary 32-lane `u8x32` SIMD String Equality Filter (65,536 rows).
+pub fn bench_dict_u8_simd_filter_64k(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 65_536u64
+    let vals = Vec.with_capacity<str>(n)
+    for i in 0..n {
+        let r = if (i & 3u64) == 0u64 { "us-east" } else if (i & 3u64) == 1u64 { "us-west" } else if (i & 3u64) == 2u64 { "eu-central" } else { "ap-south" }
+        vals.push(r)
+    }
+    let enc = mongoblood.columnar.EncodedStr.auto_encode(vals.view_of())
+    let sel = mongoblood.columnar.sel_all(n)
+    let acc: u64 = 0u64
+    while b.step() {
+        mongoblood.columnar.sel_reset_all(mut sel, n)
+        enc.filter_eq("eu-central", false, mut sel.view_of_mut())
+        acc = acc.wrapping_add(mongoblood.columnar.simd_count_sel(sel.view_of()))
+    }
+    acc
+}
+
+/// Benchmark 4: ALP Lossless Float Compute-on-Encoded Filter + Sum (65,536 prices).
+pub fn bench_alp_f64_filter_sum_64k(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 65_536u64
+    let vals = Vec.with_capacity<f64>(n)
+    for i in 0..n { vals.push(((i & 255u64).to_f64() * 0.25) + 10.0) }
+    let enc = mongoblood.columnar.EncodedF64.auto_encode(vals.view_of())
+    let sel = mongoblood.columnar.sel_all(n)
+    let acc: u64 = 0u64
+    while b.step() {
+        mongoblood.columnar.sel_reset_all(mut sel, n)
+        enc.filter(.Ge, 50.0, mut sel.view_of_mut())
+        let (s, _) = enc.sum_masked(sel.view_of())
+        acc = acc.wrapping_add(s.to_u64())
+    }
+    acc
+}
+
+/// Benchmark 5: Plain f64 SIMD `f64x4` Filter + Sum (65,536 prices, baseline vs ALP).
+pub fn bench_plain_f64_simd_filter_sum_64k(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 65_536u64
+    let vals = Vec.with_capacity<f64>(n)
+    for i in 0..n { vals.push(((i & 255u64).to_f64() * 0.25) + 10.0) }
+    let sel = mongoblood.columnar.sel_all(n)
+    let acc: u64 = 0u64
+    while b.step() {
+        mongoblood.columnar.sel_reset_all(mut sel, n)
+        mongoblood.columnar.simd_filter_f64(vals.view_of(), .Ge, 50.0, mut sel.view_of_mut())
+        let (s, _) = mongoblood.columnar.simd_sum_f64_masked(vals.view_of(), sel.view_of())
+        acc = acc.wrapping_add(s.to_u64())
+    }
+    acc
+}
+
+/// Benchmark 6: End-to-End Vectorized HTAP Dict Direct-Array GROUP BY (100,000 docs).
+pub fn bench_htap_dict_groupby_100k(mut b: std.perf.Bencher) -> u64 {
+    let col = build_synthetic_collection(100_000u64)
+    let pipe = mongoblood.mql.parse_pipeline_json(
+        r#"[{"$match":{"status":"paid"}},{"$group":{"_id":"$region","cnt":{"$sum":1},"rev":{"$sum":"$price"}}}]"#
+    ) catch { _ => [] }
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try col.aggregate_with_explain(pipe.view_of())) is .Ok((docs, _)) {
+            acc = acc.wrapping_add(docs.len())
+        }
+    }
+    acc
+}
+
+/// Benchmark 7: End-to-End Firebolt Sparse Primary Index + SIMD Global Agg (100,000 docs, 1% window).
+pub fn bench_htap_sparse_pruned_agg_100k(mut b: std.perf.Bencher) -> u64 {
+    let col = build_synthetic_collection(100_000u64)
+    let pipe = mongoblood.mql.parse_pipeline_json(
+        r#"[{"$match":{"ts":{"$gte":1700099000},"region":"us-east"}},{"$group":{"_id":null,"cnt":{"$sum":1},"rev":{"$sum":"$price"}}}]"#
+    ) catch { _ => [] }
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try col.aggregate_with_explain(pipe.view_of())) is .Ok((docs, _)) {
+            acc = acc.wrapping_add(docs.len())
+        }
+    }
+    acc
+}
+
+/// Fast synthetic BSON collection builder (direct BsonWriter, zero JSON parsing overhead!).
+pub fn build_synthetic_collection(n: u64) -> mongoblood.mql.Collection {
+    let col = mongoblood.mql.Collection.new("events", "ts", 4096u64)
+    let bw = mongoblood.bson.BsonWriter.with_capacity(128u64)
+    let regions: [str; 8] = ["us-east", "us-west", "eu-west", "eu-central", "ap-south", "ap-east", "sa-east", "ca-central"]
+    let statuses: [str; 4] = ["paid", "paid", "pending", "refunded"]
+    for i in 0..n {
+        bw.clear()
+        let st = bw.begin_doc()
+        bw.push_i64("_id", i.to_i64())
+        bw.push_i64("ts", 1_700_000_000 + i.to_i64())
+        bw.push_str("region", regions[i & 7u64])
+        bw.push_str("status", statuses[i & 3u64])
+        bw.push_i64("qty", ((i % 10u64) + 1u64).to_i64())
+        bw.push_f64("price", ((i % 200u64).to_f64() * 0.25) + 10.0)
+        bw.push_bool("vip", (i & 15u64) == 0u64)
+        bw.end_doc(st)
+        let _ = try col.insert_raw(bw.buf.view_of())
+    }
+    let _ = col.compact(false)
+    col
+}
