@@ -12,7 +12,7 @@ Every granule (default `4,096` rows) adaptively selects the tightest compute-on-
 |---|---|---|
 | **`I64`** | `RleI64` -> `BitPackedI64` (FOR) -> `Plain` | `U4Split` (4-bit SIMD nibbles), `U8` (`u8x32`), `U16` (`u16x16`), `U32` (`u32x8`), `Const` O(1); sign-bit-flipped `u64x4` for signed comparisons |
 | **`F64`** | `AlpF64` (VLDB'24 lossless decimal-to-int + sparse exceptions) -> `Plain` | Filters & sums directly in integer-domain `BitPackedI64` SIMD, multiplying once by `10^fac / 10^exp` |
-| **`Str`** | `DictStr` (`U8`/`U16`/`U32` codes) -> `FsstStr` (255-symbol 1–8B table) -> `PlainStr` | `DictStr` matches target once against dictionary and scans codes with `u8x32` SIMD; `GROUP BY` accumulates directly into a flat array indexed by dict code (zero hashing!) |
+| **`Str`** | `DictStr` (`U8`/`U16`/`U32` codes) -> `FsstStr` (255-symbol 1–8B table) -> `PlainStr` | `DictStr` matches target once against dictionary and scans codes with `u8x32` SIMD; `GROUP BY` accumulates directly into a flat array indexed by dict code (zero hashing) |
 | **`Bool`** | `EncodedBool` (1 bit/row) | Bitwise 64-row-per-instruction `u64` masks |
 
 ---
@@ -46,12 +46,12 @@ Used by **MongoBlood-Zero** so one single immutable object on S3/GCS serves both
              For ci in 0..num_cols:
                For gi in 0..num_granules:
                  [validity_bits | EncodedColData | chunk_crc32c (u32)]
-             -> All granules [g0..g1) of column ci sit contiguously -> 1 Range GET per column!
+             -> All granules [g0..g1) of column ci sit contiguously -> 1 Range GET per column
 
 [Section 2]  4 KiB Zstd-Compressed BSON Row Blocks
              For each ~4 KiB uncompressed block of raw BSON documents:
                [uncomp_len (u32) | zstd(raw_bson_docs...) | block_crc32c (u32)]
-             -> OLTP `find({_id})` fetches ONE single ~1–4 KiB Range GET!
+             -> OLTP `find({_id})` fetches ONE single ~1–4 KiB Range GET
 
 [Section 3]  Flat-Slab `_id` Point-Lookup Index (3 allocations total on decode)
              [has_bloom (u8) | 1% Bloom over canonical `_id` keys]

@@ -20,9 +20,9 @@ MongoBlood accelerates real-time analytics (`$match`, `$group`, `$sort`, `$looku
 | **OLTP Write / Ingest** | — | `78.8 ms` (`6.3M docs/s`) | `171.8 ms` (**50 CAS L0 WAL PUTs**, `2.9M docs/s`) |
 | **OLTP `_id` Point Lookup** | — | `0.48 µs/op` (`0` allocs) | **Warm:** `7 µs/op` (`0` store GETs) · **Cold:** `44 µs/op` |
 | **OLTP 2-Index Roaring AND** | — | `0.055 ms` (`62,500` hits) | — |
-| **OLAP 1% Sparse-Pruned Tail** | `42.1 ms` | `0.165 ms` (`120/123` pruned) | **Warm:** `0.384 ms` · **Cold:** `7.1 ms` (**`0.1%` of `.f3b` fetched!**) |
+| **OLAP 1% Sparse-Pruned Tail** | `42.1 ms` | `0.165 ms` (**255×**, `120/123` pruned) | **Warm:** `0.384 ms` (**110×**) · **Cold:** `7.1 ms` (**5.9×**, `0.1%` of `.f3b` fetched) |
 | **OLAP Full-Table Compute-on-Encoded Scan** | `42.1 ms` (`11.8M/s`) | **`0.364 ms` (`1.37B rows/s`, 115.5×)** | Projected column-major stripes |
-| **OLAP Dict Direct-Array `GROUP BY`** | `42.1 ms` | **`0.641 ms` (`780M rows/s`)** | **Warm:** `0.885 ms` (`564M rows/s`) · **Cold:** `9.98 ms` (**`6` Range GETs, `6.9%` of `.f3b`!**) |
+| **OLAP Dict Direct-Array `GROUP BY`** | `42.1 ms` | **`0.641 ms` (`780M rows/s`, 65.7×)** | **Warm:** `0.885 ms` (`564M rows/s`, **47.6×**) · **Cold:** `9.98 ms` (**4.2×**, `6` Range GETs, `6.9%` of `.f3b`) |
 | **Incremental Delete/Update** | — | In-memory tombstone bitmap | `18.2 ms` -> tiny `.roar` Deletion Vector (**0 rewrite of `seg-1.f3b`**) |
 
 ### Micro-Kernel Benchmarks (`blood bench`, 64k–100k rows, `-O3`)
@@ -66,7 +66,7 @@ blood build --opt 3 -o ./mongoblood_bin
 MONGOBLOOD_AUTH_TOKEN="replace-with-strong-secret" ./mongoblood_bin serve 27017
 
 # 2. Full Sidecar HTAP Stack: Smart OP_MSG Proxy + MVCC Background Compactor + $changeStream CDC
-#    Routes OLTP writes & point reads to mongod (127.0.0.1:27017) and OLAP pipelines to MongoBlood!
+#    Routes OLTP writes & point reads to mongod (127.0.0.1:27017) and OLAP pipelines to MongoBlood
 MONGOBLOOD_AUTH_TOKEN="replace-with-strong-secret" \
   ./mongoblood_bin proxy 27018 127.0.0.1 27017 prod orders .mongoblood_resume.json
 ```
