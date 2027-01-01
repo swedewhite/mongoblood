@@ -1,6 +1,6 @@
 # MongoBlood
 
-> **Note & Disclaimer:** I am not a database expert—this is a personal project to explore [Blood](https://github.com/anomalyco/blood), query engines, and database architectures.
+> **Note & Disclaimer:** I am not a database expert—this is a personal project to explore [Blood](https://github.com/anomalyco/blood), query engines, and database architectures. It is not supported or maintained by MongoDB, Inc.
 >
 > MongoBlood is a research & engineering engine built on **Blood `0.0.28`** (pre-alpha). Blood's `std.crypto` and `tls` packages are currently unaudited: for any non-loopback deployment, bind `mongoblood serve` / `mongoblood proxy` to `127.0.0.1` with `MONGOBLOOD_AUTH_TOKEN` set and terminate TLS/mTLS (and cloud S3/GCS HTTPS) via a local **Envoy**, **Nginx**, or **stunnel** sidecar. See [docs/SECURITY.md](docs/SECURITY.md) for details.
 
